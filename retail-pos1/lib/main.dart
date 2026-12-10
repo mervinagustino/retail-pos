@@ -1,354 +1,486 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+
 import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:firebase_core/firebase_core.dart';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
-import 'package:image_picker/image_picker.dart';
+import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'app_shell.dart';
-import 'bluetooth_scale_service.dart';
-import 'customer_display_service.dart';
-import 'native_customer_display_service.dart';
-import 'firebase_options.dart';
-import 'local_state_store.dart';
 
-String? _firebaseBootError;
+const Map<int, IconData> _kAllowedProductIcons = <int, IconData>{
+  0xe3a0: Icons.inventory_2_rounded,
+  0xe56c: Icons.restaurant_rounded,
+  0xe541: Icons.local_cafe_rounded,
+  0xe547: Icons.local_bar_rounded,
+  0xe559: Icons.local_grocery_store_rounded,
+  0xe8cc: Icons.shopping_bag_rounded,
+  0xe1b1: Icons.devices_rounded,
+  0xe3f4: Icons.checkroom_rounded,
+  0xe532: Icons.spa_rounded,
+  0xe8f9: Icons.star_rounded,
+};
 
-Future<void> main() async {
-  WidgetsFlutterBinding.ensureInitialized();
-  try {
-    await Firebase.initializeApp(
-      options: DefaultFirebaseOptions.currentPlatform,
+IconData _iconDataFromCodePoint(int codePoint) {
+  return _kAllowedProductIcons[codePoint] ?? Icons.inventory_2_rounded;
+}
+
+int _parseEpochMs(String? iso) {
+  if (iso == null || iso.trim().isEmpty) return 0;
+  return DateTime.tryParse(iso)?.millisecondsSinceEpoch ?? 0;
+}
+
+class Esp32ScaleReading {
+  final double weightKg;
+  final bool stable;
+  final bool connected;
+  final String unit;
+  final String rawLine;
+  final String updatedAtIso;
+
+  const Esp32ScaleReading({
+    required this.weightKg,
+    required this.stable,
+    required this.connected,
+    this.unit = 'kg',
+    this.rawLine = '',
+    required this.updatedAtIso,
+  });
+
+  Esp32ScaleReading copyWith({
+    double? weightKg,
+    bool? stable,
+    bool? connected,
+    String? unit,
+    String? rawLine,
+    String? updatedAtIso,
+  }) {
+    return Esp32ScaleReading(
+      weightKg: weightKg ?? this.weightKg,
+      stable: stable ?? this.stable,
+      connected: connected ?? this.connected,
+      unit: unit ?? this.unit,
+      rawLine: rawLine ?? this.rawLine,
+      updatedAtIso: updatedAtIso ?? this.updatedAtIso,
     );
-  } catch (e) {
-    _firebaseBootError = '$e';
   }
-  runApp(const ZirtechPosApp());
 }
 
-class ZirtechPosApp extends StatefulWidget {
-  const ZirtechPosApp({super.key});
-  @override
-  State<ZirtechPosApp> createState() => _ZirtechPosAppState();
-}
+class Esp32ScaleClient {
+  final String ip;
+  final int port;
+  final void Function(Esp32ScaleReading reading) onUpdate;
 
-class _ZirtechPosAppState extends State<ZirtechPosApp> {
-  final AppState state = AppState();
+  Timer? _timer;
+  bool _busy = false;
+  http.Client? _httpClient;
 
-  @override
-  void dispose() {
-    state.dispose();
-    super.dispose();
+  Esp32ScaleClient({
+    required this.ip,
+    this.port = 80,
+    required this.onUpdate,
+  });
+
+  void start({Duration interval = const Duration(milliseconds: 900)}) {
+    stop();
+    _httpClient = http.Client();
+    _timer = Timer.periodic(interval, (_) {
+      unawaited(pollOnce());
+    });
+    unawaited(pollOnce());
   }
 
-  @override
-  Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: state,
-      builder: (context, _) {
-        return MaterialApp(
-          debugShowCheckedModeBanner: false,
-          title: 'ZIRTECH POS',
-          theme: ThemeData(
-            useMaterial3: true,
-            colorScheme: ColorScheme.fromSeed(
-              seedColor: const Color(0xFF4CAF50),
-              brightness: Brightness.light,
-            ),
-            scaffoldBackgroundColor: const Color(0xFFF3F4F6),
+  void stop() {
+    _timer?.cancel();
+    _timer = null;
+    _httpClient?.close();
+    _httpClient = null;
+    _busy = false;
+  }
+
+  Future<void> pollOnce() async {
+    if (_busy) return;
+    final trimmedIp = ip.trim();
+    if (trimmedIp.isEmpty) return;
+
+    _busy = true;
+    final client = _httpClient ?? http.Client();
+    try {
+      final uri = Uri.parse('http://$trimmedIp:$port/weight');
+      final res = await client.get(uri).timeout(const Duration(seconds: 2));
+      if (res.statusCode == 200) {
+        final body = res.body.trim();
+        double weight = 0.0;
+        bool stable = false;
+        String unit = 'kg';
+
+        final numMatch = RegExp(r'(-?\d+(?:\.\d+)?)').firstMatch(body);
+        if (numMatch != null) {
+          weight = double.tryParse(numMatch.group(1)!) ?? 0.0;
+        }
+        final lower = body.toLowerCase();
+        if (lower.contains('lbs') || lower.contains('lb')) {
+          unit = 'lb';
+        } else if (lower.contains('g') && !lower.contains('kg')) {
+          unit = 'g';
+        }
+        stable = body.toUpperCase().contains('ST') ||
+            lower.contains('stable') ||
+            !body.toUpperCase().contains('US');
+
+        onUpdate(
+          Esp32ScaleReading(
+            weightKg: weight,
+            stable: stable,
+            connected: true,
+            unit: unit,
+            rawLine: body,
+            updatedAtIso: DateTime.now().toIso8601String(),
           ),
-          darkTheme: ThemeData(
-            useMaterial3: true,
-            colorScheme: ColorScheme.fromSeed(
-              seedColor: const Color(0xFF4CAF50),
-              brightness: Brightness.dark,
-            ),
-            scaffoldBackgroundColor: const Color(0xFF121417),
-          ),
-          themeMode: state.darkMode ? ThemeMode.dark : ThemeMode.light,
-          home: AppShell(state: state),
         );
-      },
-    );
+      } else {
+        onUpdate(
+          Esp32ScaleReading(
+            weightKg: 0.0,
+            stable: false,
+            connected: false,
+            rawLine: 'HTTP ${res.statusCode}',
+            updatedAtIso: DateTime.now().toIso8601String(),
+          ),
+        );
+      }
+    } catch (e) {
+      onUpdate(
+        Esp32ScaleReading(
+          weightKg: 0.0,
+          stable: false,
+          connected: false,
+          rawLine: e.toString(),
+          updatedAtIso: DateTime.now().toIso8601String(),
+        ),
+      );
+    } finally {
+      if (_httpClient == null) {
+        client.close();
+      }
+      _busy = false;
+    }
   }
 }
 
-enum StaffRole { owner, admin, manager, cashier }
+enum StaffRole { cashier, manager, admin }
+
+class StoreLocation {
+  final String id;
+  final String name;
+  final String address;
+  final String phone;
+  final String tin;
+  final String receiptFooter;
+  final String updatedAtIso;
+
+  StoreLocation({
+    required this.id,
+    required this.name,
+    required this.address,
+    this.phone = '',
+    this.tin = '',
+    this.receiptFooter = 'Thank you for your business!',
+    String? updatedAtIso,
+  }) : updatedAtIso = updatedAtIso ?? DateTime.now().toIso8601String();
+
+  StoreLocation copyWith({
+    String? id,
+    String? name,
+    String? address,
+    String? phone,
+    String? tin,
+    String? receiptFooter,
+    String? updatedAtIso,
+  }) {
+    return StoreLocation(
+      id: id ?? this.id,
+      name: name ?? this.name,
+      address: address ?? this.address,
+      phone: phone ?? this.phone,
+      tin: tin ?? this.tin,
+      receiptFooter: receiptFooter ?? this.receiptFooter,
+      updatedAtIso: updatedAtIso ?? DateTime.now().toIso8601String(),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'address': address,
+        'phone': phone,
+        'tin': tin,
+        'receiptFooter': receiptFooter,
+        'updatedAtIso': updatedAtIso,
+      };
+
+  factory StoreLocation.fromJson(Map<String, dynamic> json) => StoreLocation(
+        id: json['id']?.toString() ?? '',
+        name: json['name']?.toString() ?? 'Store',
+        address: json['address']?.toString() ?? '',
+        phone: json['phone']?.toString() ?? '',
+        tin: json['tin']?.toString() ?? '',
+        receiptFooter: json['receiptFooter']?.toString() ?? 'Thank you for your business!',
+        updatedAtIso: json['updatedAtIso']?.toString(),
+      );
+}
+
+class StoreOwnerAccount {
+  final String id;
+  final String username;
+  final String password;
+  final String storeName;
+  final String storeId;
+  final String ownerName;
+  final String email;
+  final String licenseKey;
+  final String? expiresAtIso;
+  final String updatedAtIso;
+
+  StoreOwnerAccount({
+    required this.id,
+    required this.username,
+    required this.password,
+    required this.storeName,
+    required this.storeId,
+    required this.ownerName,
+    this.email = '',
+    this.licenseKey = '',
+    this.expiresAtIso,
+    String? updatedAtIso,
+  }) : updatedAtIso = updatedAtIso ?? DateTime.now().toIso8601String();
+
+  StoreOwnerAccount copyWith({
+    String? id,
+    String? username,
+    String? password,
+    String? storeName,
+    String? storeId,
+    String? ownerName,
+    String? email,
+    String? licenseKey,
+    String? expiresAtIso,
+    String? updatedAtIso,
+  }) {
+    return StoreOwnerAccount(
+      id: id ?? this.id,
+      username: username ?? this.username,
+      password: password ?? this.password,
+      storeName: storeName ?? this.storeName,
+      storeId: storeId ?? this.storeId,
+      ownerName: ownerName ?? this.ownerName,
+      email: email ?? this.email,
+      licenseKey: licenseKey ?? this.licenseKey,
+      expiresAtIso: expiresAtIso ?? this.expiresAtIso,
+      updatedAtIso: updatedAtIso ?? DateTime.now().toIso8601String(),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'username': username,
+        'password': password,
+        'storeName': storeName,
+        'storeId': storeId,
+        'ownerName': ownerName,
+        'email': email,
+        'licenseKey': licenseKey,
+        'expiresAtIso': expiresAtIso,
+        'updatedAtIso': updatedAtIso,
+      };
+
+  factory StoreOwnerAccount.fromJson(Map<String, dynamic> json) => StoreOwnerAccount(
+        id: json['id']?.toString() ?? '',
+        username: json['username']?.toString() ?? '',
+        password: json['password']?.toString() ?? '',
+        storeName: json['storeName']?.toString() ?? '',
+        storeId: json['storeId']?.toString() ?? 'default',
+        ownerName: json['ownerName']?.toString() ?? '',
+        email: json['email']?.toString() ?? '',
+        licenseKey: json['licenseKey']?.toString() ?? '',
+        expiresAtIso: json['expiresAtIso']?.toString(),
+        updatedAtIso: json['updatedAtIso']?.toString(),
+      );
+}
 
 class UserAccount {
   final String id;
   final String name;
   final String pin;
   final StaffRole role;
-  final List<String> permissions;
-  String? storeId;
-  bool active;
+  final String storeId;
+  final bool active;
+  final String updatedAtIso;
 
   UserAccount({
     required this.id,
     required this.name,
     required this.pin,
     required this.role,
-    required this.permissions,
-    this.storeId,
+    this.storeId = 'default',
     this.active = true,
-  });
+    String? updatedAtIso,
+  }) : updatedAtIso = updatedAtIso ?? DateTime.now().toIso8601String();
 
-  bool can(String permission) =>
-      role == StaffRole.owner ||
-      role == StaffRole.admin ||
-      permissions.contains(permission);
+  UserAccount copyWith({
+    String? id,
+    String? name,
+    String? pin,
+    StaffRole? role,
+    String? storeId,
+    bool? active,
+    String? updatedAtIso,
+  }) {
+    return UserAccount(
+      id: id ?? this.id,
+      name: name ?? this.name,
+      pin: pin ?? this.pin,
+      role: role ?? this.role,
+      storeId: storeId ?? this.storeId,
+      active: active ?? this.active,
+      updatedAtIso: updatedAtIso ?? DateTime.now().toIso8601String(),
+    );
+  }
 
   Map<String, dynamic> toJson() => {
         'id': id,
         'name': name,
         'pin': pin,
         'role': role.name,
-        'permissions': permissions,
         'storeId': storeId,
         'active': active,
+        'updatedAtIso': updatedAtIso,
       };
 
-  static UserAccount fromJson(Map<String, dynamic> j) {
-    final roleName = '${j['role'] ?? 'cashier'}';
-    final role = StaffRole.values.firstWhere(
-      (r) => r.name == roleName,
-      orElse: () => StaffRole.cashier,
-    );
-    return UserAccount(
-      id: '${j['id'] ?? ''}',
-      name: '${j['name'] ?? ''}',
-      pin: '${j['pin'] ?? '0000'}',
-      role: role,
-      permissions: ((j['permissions'] as List?) ?? const [])
-          .map((e) => '$e')
-          .toList(),
-      storeId: j['storeId'] == null ? null : '${j['storeId']}',
-      active: j['active'] != false,
-    );
-  }
-}
-
-class StoreOwnerAccount {
-  final String id;
-  String fullName;
-  String address;
-  String email;
-  String username;
-  String password;
-  String rfidCardNumber;
-  String accessRole;
-  double storageQuotaMb;
-  double storageUsedMb;
-  bool active;
-
-  StoreOwnerAccount({
-    required this.id,
-    required this.fullName,
-    this.address = '',
-    required this.email,
-    required this.username,
-    required this.password,
-    this.rfidCardNumber = '',
-    this.accessRole = 'Store Owner',
-    this.storageQuotaMb = 50.0,
-    this.storageUsedMb = 0.0,
-    this.active = true,
-  });
-
-  Map<String, dynamic> toJson() => {
-        'id': id,
-        'fullName': fullName,
-        'address': address,
-        'email': email,
-        'username': username,
-        'password': password,
-        'rfidCardNumber': rfidCardNumber,
-        'accessRole': accessRole,
-        'storageQuotaMb': storageQuotaMb,
-        'storageUsedMb': storageUsedMb,
-        'active': active,
-      };
-
-  static StoreOwnerAccount fromJson(Map<String, dynamic> j) => StoreOwnerAccount(
-        id: '${j['id'] ?? ''}',
-        fullName: '${j['fullName'] ?? ''}',
-        address: '${j['address'] ?? ''}',
-        email: '${j['email'] ?? ''}',
-        username: '${j['username'] ?? ''}',
-        password: '${j['password'] ?? ''}',
-        rfidCardNumber: '${j['rfidCardNumber'] ?? ''}',
-        accessRole: '${j['accessRole'] ?? 'Store Owner'}',
-        storageQuotaMb: (j['storageQuotaMb'] as num?)?.toDouble() ?? 50.0,
-        storageUsedMb: (j['storageUsedMb'] as num?)?.toDouble() ?? 0.0,
-        active: j['active'] != false,
-      );
-}
-
-class StoreLocation {
-  final String id;
-  String name;
-  String address;
-  String tin;
-  String phone;
-  String receiptHeader;
-  String receiptFooter;
-  double storageQuotaMb;
-  double storageUsedMb;
-  String licenseKey;
-  DateTime? licenseExpiresAt;
-  String? ownerAccountId;
-  bool active;
-
-  StoreLocation({
-    required this.id,
-    required this.name,
-    required this.address,
-    this.tin = '000-000-000-000',
-    this.phone = '+63 900 000 0000',
-    this.receiptHeader = 'Thank you for shopping with us!',
-    this.receiptFooter = 'Goods sold are subject to store return policy.',
-    this.storageQuotaMb = 50.0,
-    this.storageUsedMb = 0.0,
-    this.licenseKey = '',
-    this.licenseExpiresAt,
-    this.ownerAccountId,
-    this.active = true,
-  });
-
-  bool get licenseExpired =>
-      licenseExpiresAt != null && DateTime.now().isAfter(licenseExpiresAt!);
-
-  Map<String, dynamic> toJson() => {
-        'id': id,
-        'name': name,
-        'address': address,
-        'tin': tin,
-        'phone': phone,
-        'receiptHeader': receiptHeader,
-        'receiptFooter': receiptFooter,
-        'storageQuotaMb': storageQuotaMb,
-        'storageUsedMb': storageUsedMb,
-        'licenseKey': licenseKey,
-        'licenseExpiresAt': licenseExpiresAt?.toIso8601String(),
-        'ownerAccountId': ownerAccountId,
-        'active': active,
-      };
-
-  static StoreLocation fromJson(Map<String, dynamic> j) => StoreLocation(
-        id: '${j['id'] ?? ''}',
-        name: '${j['name'] ?? ''}',
-        address: '${j['address'] ?? ''}',
-        tin: '${j['tin'] ?? '000-000-000-000'}',
-        phone: '${j['phone'] ?? '+63 900 000 0000'}',
-        receiptHeader:
-            '${j['receiptHeader'] ?? 'Thank you for shopping with us!'}',
-        receiptFooter:
-            '${j['receiptFooter'] ?? 'Goods sold are subject to store return policy.'}',
-        storageQuotaMb: (j['storageQuotaMb'] as num?)?.toDouble() ?? 50.0,
-        storageUsedMb: (j['storageUsedMb'] as num?)?.toDouble() ?? 0.0,
-        licenseKey: '${j['licenseKey'] ?? ''}',
-        licenseExpiresAt: j['licenseExpiresAt'] == null
-            ? null
-            : DateTime.tryParse('${j['licenseExpiresAt']}'),
-        ownerAccountId:
-            j['ownerAccountId'] == null ? null : '${j['ownerAccountId']}',
-        active: j['active'] != false,
+  factory UserAccount.fromJson(Map<String, dynamic> json) => UserAccount(
+        id: json['id']?.toString() ?? '',
+        name: json['name']?.toString() ?? '',
+        pin: json['pin']?.toString() ?? '',
+        role: StaffRole.values.firstWhere(
+          (e) => e.name == json['role']?.toString(),
+          orElse: () => StaffRole.cashier,
+        ),
+        storeId: json['storeId']?.toString() ?? 'default',
+        active: json['active'] as bool? ?? true,
+        updatedAtIso: json['updatedAtIso']?.toString(),
       );
 }
 
 class ProductVariant {
   final String id;
   final String name;
+  final double priceDelta;
+  final double? overridePrice;
   final String sku;
-  final String barcode;
-  final double price;
-  final double cost;
-  int stock;
 
-  ProductVariant({
+  const ProductVariant({
     required this.id,
     required this.name,
-    required this.sku,
-    required this.barcode,
-    required this.price,
-    required this.cost,
-    required this.stock,
+    this.priceDelta = 0.0,
+    this.overridePrice,
+    this.sku = '',
+  });
+
+  double resolvePrice(double basePrice) => overridePrice ?? (basePrice + priceDelta);
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'priceDelta': priceDelta,
+        'overridePrice': overridePrice,
+        'sku': sku,
+      };
+
+  factory ProductVariant.fromJson(Map<String, dynamic> json) => ProductVariant(
+        id: json['id']?.toString() ?? '',
+        name: json['name']?.toString() ?? '',
+        priceDelta: (json['priceDelta'] as num?)?.toDouble() ?? 0.0,
+        overridePrice: (json['overridePrice'] as num?)?.toDouble(),
+        sku: json['sku']?.toString() ?? '',
+      );
+}
+
+class ModifierOption {
+  final String id;
+  final String name;
+  final double priceDelta;
+
+  const ModifierOption({
+    required this.id,
+    required this.name,
+    this.priceDelta = 0.0,
   });
 
   Map<String, dynamic> toJson() => {
         'id': id,
         'name': name,
-        'sku': sku,
-        'barcode': barcode,
-        'price': price,
-        'cost': cost,
-        'stock': stock,
+        'priceDelta': priceDelta,
       };
 
-  static ProductVariant fromJson(Map<String, dynamic> j) => ProductVariant(
-        id: '${j['id'] ?? ''}',
-        name: '${j['name'] ?? ''}',
-        sku: '${j['sku'] ?? ''}',
-        barcode: '${j['barcode'] ?? ''}',
-        price: (j['price'] as num?)?.toDouble() ?? 0,
-        cost: (j['cost'] as num?)?.toDouble() ?? 0,
-        stock: (j['stock'] as num?)?.toInt() ?? 0,
-      );
-}
-
-class ModifierOption {
-  final String name;
-  final double priceDelta;
-  const ModifierOption(this.name, this.priceDelta);
-
-  Map<String, dynamic> toJson() => {'name': name, 'priceDelta': priceDelta};
-  static ModifierOption fromJson(Map<String, dynamic> j) => ModifierOption(
-        '${j['name'] ?? ''}',
-        (j['priceDelta'] as num?)?.toDouble() ?? 0,
+  factory ModifierOption.fromJson(Map<String, dynamic> json) => ModifierOption(
+        id: json['id']?.toString() ?? '',
+        name: json['name']?.toString() ?? '',
+        priceDelta: (json['priceDelta'] as num?)?.toDouble() ?? 0.0,
       );
 }
 
 class ModifierGroup {
+  final String id;
   final String name;
+  final bool requiredSelection;
   final bool multiSelect;
   final List<ModifierOption> options;
+
   const ModifierGroup({
+    required this.id,
     required this.name,
-    this.multiSelect = false,
-    required this.options,
+    this.requiredSelection = false,
+    this.multiSelect = true,
+    this.options = const [],
   });
 
   Map<String, dynamic> toJson() => {
+        'id': id,
         'name': name,
+        'requiredSelection': requiredSelection,
         'multiSelect': multiSelect,
         'options': options.map((o) => o.toJson()).toList(),
       };
-  static ModifierGroup fromJson(Map<String, dynamic> j) => ModifierGroup(
-        name: '${j['name'] ?? ''}',
-        multiSelect: j['multiSelect'] == true,
-        options: ((j['options'] as List?) ?? const [])
+
+  factory ModifierGroup.fromJson(Map<String, dynamic> json) => ModifierGroup(
+        id: json['id']?.toString() ?? '',
+        name: json['name']?.toString() ?? '',
+        requiredSelection: json['requiredSelection'] as bool? ?? false,
+        multiSelect: json['multiSelect'] as bool? ?? true,
+        options: (json['options'] as List<dynamic>? ?? const [])
             .whereType()
-            .map((o) => ModifierOption.fromJson(Map<String, dynamic>.from(o)))
+            .map((m) => ModifierOption.fromJson(Map<String, dynamic>.from(m)))
             .toList(),
       );
 }
 
 class CompositeComponent {
   final String productId;
-  final double qtyPerUnit;
-  const CompositeComponent({required this.productId, required this.qtyPerUnit});
+  final double quantity;
 
-  Map<String, dynamic> toJson() =>
-      {'productId': productId, 'qtyPerUnit': qtyPerUnit};
-  static CompositeComponent fromJson(Map<String, dynamic> j) =>
-      CompositeComponent(
-        productId: '${j['productId'] ?? ''}',
-        qtyPerUnit: (j['qtyPerUnit'] as num?)?.toDouble() ?? 1,
+  const CompositeComponent({
+    required this.productId,
+    required this.quantity,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'productId': productId,
+        'quantity': quantity,
+      };
+
+  factory CompositeComponent.fromJson(Map<String, dynamic> json) => CompositeComponent(
+        productId: json['productId']?.toString() ?? '',
+        quantity: (json['quantity'] as num?)?.toDouble() ?? 0.0,
       );
 }
 
@@ -358,95 +490,80 @@ class Product {
   final String category;
   final double price;
   final double cost;
+  final double stock;
+  final String unit;
   final String sku;
   final String barcode;
-  final Color color;
   final IconData icon;
   final String? imagePath;
-  final bool soldByWeight;
-  final String unitLabel;
-  final String kitchenStation;
-  int stock;
-  int lowStockThreshold;
-  bool trackStock;
-  bool active;
+  final bool isComposite;
+  final List<CompositeComponent> components;
   final List<ProductVariant> variants;
-  final List<ModifierGroup> modifiers;
-  final List<CompositeComponent> recipe;
+  final List<ModifierGroup> modifierGroups;
+  final bool trackInventory;
   final String storeId;
+  final String updatedAtIso;
 
   Product({
     required this.id,
     required this.name,
     required this.category,
     required this.price,
-    required this.cost,
-    required this.sku,
-    required this.barcode,
-    required this.color,
-    required this.icon,
-    this.imagePath,
-    this.soldByWeight = false,
-    this.unitLabel = 'pc',
-    this.kitchenStation = 'Counter',
+    this.cost = 0.0,
     required this.stock,
-    this.lowStockThreshold = 8,
-    this.trackStock = true,
-    this.active = true,
+    this.unit = 'pc',
+    this.sku = '',
+    this.barcode = '',
+    this.icon = Icons.inventory_2_rounded,
+    this.imagePath,
+    this.isComposite = false,
+    this.components = const [],
     this.variants = const [],
-    this.modifiers = const [],
-    this.recipe = const [],
-    this.storeId = 'store-1',
-  });
-
-  bool get isComposite => recipe.isNotEmpty;
-  bool get isLowStock => trackStock && stock <= lowStockThreshold;
+    this.modifierGroups = const [],
+    this.trackInventory = true,
+    this.storeId = 'default',
+    String? updatedAtIso,
+  }) : updatedAtIso = updatedAtIso ?? DateTime.now().toIso8601String();
 
   Product copyWith({
+    String? id,
     String? name,
     String? category,
     double? price,
     double? cost,
+    double? stock,
+    String? unit,
     String? sku,
     String? barcode,
-    Color? color,
     IconData? icon,
     String? imagePath,
-    bool clearImagePath = false,
-    bool? soldByWeight,
-    String? unitLabel,
-    String? kitchenStation,
-    int? stock,
-    int? lowStockThreshold,
-    bool? trackStock,
-    bool? active,
+    bool? isComposite,
+    List<CompositeComponent>? components,
     List<ProductVariant>? variants,
-    List<ModifierGroup>? modifiers,
-    List<CompositeComponent>? recipe,
+    List<ModifierGroup>? modifierGroups,
+    bool? trackInventory,
     String? storeId,
+    String? updatedAtIso,
   }) {
     return Product(
-      id: id,
+      id: id ?? this.id,
       name: name ?? this.name,
       category: category ?? this.category,
       price: price ?? this.price,
       cost: cost ?? this.cost,
+      stock: stock ?? this.stock,
+      unit: unit ?? this.unit,
       sku: sku ?? this.sku,
       barcode: barcode ?? this.barcode,
-      color: color ?? this.color,
       icon: icon ?? this.icon,
-      imagePath: clearImagePath ? null : (imagePath ?? this.imagePath),
-      soldByWeight: soldByWeight ?? this.soldByWeight,
-      unitLabel: unitLabel ?? this.unitLabel,
-      kitchenStation: kitchenStation ?? this.kitchenStation,
-      stock: stock ?? this.stock,
-      lowStockThreshold: lowStockThreshold ?? this.lowStockThreshold,
-      trackStock: trackStock ?? this.trackStock,
-      active: active ?? this.active,
+      imagePath: imagePath ?? this.imagePath,
+      isComposite: isComposite ?? this.isComposite,
+      components: components ?? this.components,
       variants: variants ?? this.variants,
-      modifiers: modifiers ?? this.modifiers,
-      recipe: recipe ?? this.recipe,
+      modifierGroups: modifierGroups ?? this.modifierGroups,
+      trackInventory: trackInventory ?? this.trackInventory,
       storeId: storeId ?? this.storeId,
+      updatedAtIso: updatedAtIso ?? DateTime.now().toIso8601String(),
     );
   }
 
@@ -456,131 +573,134 @@ class Product {
         'category': category,
         'price': price,
         'cost': cost,
+        'stock': stock,
+        'unit': unit,
         'sku': sku,
         'barcode': barcode,
-        'colorValue': color.toARGB32(),
         'iconCodePoint': icon.codePoint,
         'imagePath': imagePath,
-        'soldByWeight': soldByWeight,
-        'unitLabel': unitLabel,
-        'kitchenStation': kitchenStation,
-        'stock': stock,
-        'lowStockThreshold': lowStockThreshold,
-        'trackStock': trackStock,
-        'active': active,
+        'isComposite': isComposite,
+        'components': components.map((c) => c.toJson()).toList(),
         'variants': variants.map((v) => v.toJson()).toList(),
-        'modifiers': modifiers.map((m) => m.toJson()).toList(),
-        'recipe': recipe.map((r) => r.toJson()).toList(),
+        'modifierGroups': modifierGroups.map((g) => g.toJson()).toList(),
+        'trackInventory': trackInventory,
         'storeId': storeId,
+        'updatedAtIso': updatedAtIso,
       };
 
-  static Product fromJson(Map<String, dynamic> j) => Product(
-        id: '${j['id'] ?? ''}',
-        name: '${j['name'] ?? ''}',
-        category: '${j['category'] ?? 'General'}',
-        price: (j['price'] as num?)?.toDouble() ?? 0,
-        cost: (j['cost'] as num?)?.toDouble() ?? 0,
-        sku: '${j['sku'] ?? ''}',
-        barcode: '${j['barcode'] ?? ''}',
-        color: Color((j['colorValue'] as num?)?.toInt() ?? 0xFF4CAF50),
-        icon: IconData(
-          (j['iconCodePoint'] as num?)?.toInt() ?? Icons.inventory_2.codePoint,
-          fontFamily: 'MaterialIcons',
-        ),
-        imagePath: j['imagePath'] == null ? null : '${j['imagePath']}',
-        soldByWeight: j['soldByWeight'] == true,
-        unitLabel: '${j['unitLabel'] ?? 'pc'}',
-        kitchenStation: '${j['kitchenStation'] ?? 'Counter'}',
-        stock: (j['stock'] as num?)?.toInt() ?? 0,
-        lowStockThreshold: (j['lowStockThreshold'] as num?)?.toInt() ?? 8,
-        trackStock: j['trackStock'] != false,
-        active: j['active'] != false,
-        variants: ((j['variants'] as List?) ?? const [])
-            .whereType()
-            .map((v) => ProductVariant.fromJson(Map<String, dynamic>.from(v)))
-            .toList(),
-        modifiers: ((j['modifiers'] as List?) ?? const [])
-            .whereType()
-            .map((m) => ModifierGroup.fromJson(Map<String, dynamic>.from(m)))
-            .toList(),
-        recipe: ((j['recipe'] as List?) ?? const [])
-            .whereType()
-            .map((r) => CompositeComponent.fromJson(Map<String, dynamic>.from(r)))
-            .toList(),
-        storeId: '${j['storeId'] ?? 'store-1'}',
-      );
+  factory Product.fromJson(Map<String, dynamic> json) {
+    final codePoint = (json['iconCodePoint'] as num?)?.toInt() ?? Icons.inventory_2_rounded.codePoint;
+    return Product(
+      id: json['id']?.toString() ?? '',
+      name: json['name']?.toString() ?? '',
+      category: json['category']?.toString() ?? 'General',
+      price: (json['price'] as num?)?.toDouble() ?? 0.0,
+      cost: (json['cost'] as num?)?.toDouble() ?? 0.0,
+      stock: (json['stock'] as num?)?.toDouble() ?? 0.0,
+      unit: json['unit']?.toString() ?? 'pc',
+      sku: json['sku']?.toString() ?? '',
+      barcode: json['barcode']?.toString() ?? '',
+      icon: _iconDataFromCodePoint(codePoint),
+      imagePath: json['imagePath']?.toString(),
+      isComposite: json['isComposite'] as bool? ?? false,
+      components: (json['components'] as List<dynamic>? ?? const [])
+          .whereType()
+          .map((m) => CompositeComponent.fromJson(Map<String, dynamic>.from(m)))
+          .toList(),
+      variants: (json['variants'] as List<dynamic>? ?? const [])
+          .whereType()
+          .map((m) => ProductVariant.fromJson(Map<String, dynamic>.from(m)))
+          .toList(),
+      modifierGroups: (json['modifierGroups'] as List<dynamic>? ?? const [])
+          .whereType()
+          .map((m) => ModifierGroup.fromJson(Map<String, dynamic>.from(m)))
+          .toList(),
+      trackInventory: json['trackInventory'] as bool? ?? true,
+      storeId: json['storeId']?.toString() ?? 'default',
+      updatedAtIso: json['updatedAtIso']?.toString(),
+    );
+  }
 }
 
 class CartItem {
   final Product product;
-  final ProductVariant? variant;
-  final List<ModifierOption> selectedModifiers;
   final double quantity;
-  final String note;
-  final double itemDiscount;
+  final ProductVariant? selectedVariant;
+  final List<ModifierOption> selectedModifiers;
+  final String? note;
 
-  CartItem({
+  const CartItem({
     required this.product,
-    this.variant,
-    this.selectedModifiers = const [],
     required this.quantity,
-    this.note = '',
-    this.itemDiscount = 0,
+    this.selectedVariant,
+    this.selectedModifiers = const [],
+    this.note,
   });
 
-  String get lineKey =>
-      '${product.id}|${variant?.id ?? 'base'}|${selectedModifiers.map((m) => m.name).join(',')}|$note';
+  double get unitPrice {
+    final base = selectedVariant != null
+        ? selectedVariant!.resolvePrice(product.price)
+        : product.price;
+    final mods = selectedModifiers.fold<double>(0.0, (sum, m) => sum + m.priceDelta);
+    return base + mods;
+  }
 
-  double get baseUnitPrice => variant?.price ?? product.price;
-  double get unitCost => variant?.cost ?? product.cost;
-  double get modifierTotal =>
-      selectedModifiers.fold(0.0, (s, m) => s + m.priceDelta);
-  double get effectiveUnitPrice => baseUnitPrice + modifierTotal;
-  double get lineSubtotal =>
-      (effectiveUnitPrice * quantity - itemDiscount).clamp(0, double.infinity);
-  double get lineCost => unitCost * quantity;
+  double get lineTotal => unitPrice * quantity;
+
+  String get configurationKey {
+    final modIds = selectedModifiers.map((m) => m.id).toList()..sort();
+    return '${product.id}|${selectedVariant?.id ?? ''}|${modIds.join(',')}|${note ?? ''}';
+  }
+
+  String get displaySubtitle {
+    final parts = <String>[];
+    if (selectedVariant != null) parts.add(selectedVariant!.name);
+    if (selectedModifiers.isNotEmpty) {
+      parts.add(selectedModifiers.map((m) => m.name).join(', '));
+    }
+    if (note != null && note!.trim().isNotEmpty) parts.add('Note: ${note!.trim()}');
+    return parts.join(' • ');
+  }
 
   CartItem copyWith({
+    Product? product,
     double? quantity,
+    ProductVariant? selectedVariant,
+    List<ModifierOption>? selectedModifiers,
     String? note,
-    double? itemDiscount,
   }) {
     return CartItem(
-      product: product,
-      variant: variant,
-      selectedModifiers: selectedModifiers,
+      product: product ?? this.product,
       quantity: quantity ?? this.quantity,
+      selectedVariant: selectedVariant ?? this.selectedVariant,
+      selectedModifiers: selectedModifiers ?? this.selectedModifiers,
       note: note ?? this.note,
-      itemDiscount: itemDiscount ?? this.itemDiscount,
     );
   }
 
   Map<String, dynamic> toJson() => {
         'product': product.toJson(),
-        'variant': variant?.toJson(),
-        'selectedModifiers': selectedModifiers.map((m) => m.toJson()).toList(),
         'quantity': quantity,
+        'selectedVariant': selectedVariant?.toJson(),
+        'selectedModifiers': selectedModifiers.map((m) => m.toJson()).toList(),
         'note': note,
-        'itemDiscount': itemDiscount,
       };
 
-  static CartItem fromJson(Map<String, dynamic> j) => CartItem(
-        product: Product.fromJson(
-          Map<String, dynamic>.from((j['product'] as Map?) ?? const {}),
-        ),
-        variant: j['variant'] is Map
-            ? ProductVariant.fromJson(
-                Map<String, dynamic>.from(j['variant'] as Map),
-              )
-            : null,
-        selectedModifiers: ((j['selectedModifiers'] as List?) ?? const [])
-            .whereType()
-            .map((m) => ModifierOption.fromJson(Map<String, dynamic>.from(m)))
-            .toList(),
-        quantity: (j['quantity'] as num?)?.toDouble() ?? 1,
-        note: '${j['note'] ?? ''}',
-        itemDiscount: (j['itemDiscount'] as num?)?.toDouble() ?? 0,
-      );
+  factory CartItem.fromJson(Map<String, dynamic> json) {
+    final rawVariant = json['selectedVariant'];
+    return CartItem(
+      product: Product.fromJson(Map<String, dynamic>.from(json['product'] as Map? ?? {})),
+      quantity: (json['quantity'] as num?)?.toDouble() ?? 1.0,
+      selectedVariant: rawVariant is Map
+          ? ProductVariant.fromJson(Map<String, dynamic>.from(rawVariant))
+          : null,
+      selectedModifiers: (json['selectedModifiers'] as List<dynamic>? ?? const [])
+          .whereType()
+          .map((m) => ModifierOption.fromJson(Map<String, dynamic>.from(m)))
+          .toList(),
+      note: json['note']?.toString(),
+    );
+  }
 }
 
 class Customer {
@@ -588,98 +708,112 @@ class Customer {
   final String name;
   final String phone;
   final String email;
-  final String tier;
-  int points;
-  double totalSpent;
-  int visits;
-  String notes;
+  final int points;
+  final double totalSpent;
+  final String storeId;
+  final String updatedAtIso;
 
   Customer({
     required this.id,
     required this.name,
-    required this.phone,
+    this.phone = '',
     this.email = '',
-    this.tier = 'Regular',
     this.points = 0,
-    this.totalSpent = 0,
-    this.visits = 0,
-    this.notes = '',
-  });
+    this.totalSpent = 0.0,
+    this.storeId = 'default',
+    String? updatedAtIso,
+  }) : updatedAtIso = updatedAtIso ?? DateTime.now().toIso8601String();
+
+  Customer copyWith({
+    String? id,
+    String? name,
+    String? phone,
+    String? email,
+    int? points,
+    double? totalSpent,
+    String? storeId,
+    String? updatedAtIso,
+  }) {
+    return Customer(
+      id: id ?? this.id,
+      name: name ?? this.name,
+      phone: phone ?? this.phone,
+      email: email ?? this.email,
+      points: points ?? this.points,
+      totalSpent: totalSpent ?? this.totalSpent,
+      storeId: storeId ?? this.storeId,
+      updatedAtIso: updatedAtIso ?? DateTime.now().toIso8601String(),
+    );
+  }
 
   Map<String, dynamic> toJson() => {
         'id': id,
         'name': name,
         'phone': phone,
         'email': email,
-        'tier': tier,
         'points': points,
         'totalSpent': totalSpent,
-        'visits': visits,
-        'notes': notes,
+        'storeId': storeId,
+        'updatedAtIso': updatedAtIso,
       };
 
-  static Customer fromJson(Map<String, dynamic> j) => Customer(
-        id: '${j['id'] ?? ''}',
-        name: '${j['name'] ?? ''}',
-        phone: '${j['phone'] ?? ''}',
-        email: '${j['email'] ?? ''}',
-        tier: '${j['tier'] ?? 'Regular'}',
-        points: (j['points'] as num?)?.toInt() ?? 0,
-        totalSpent: (j['totalSpent'] as num?)?.toDouble() ?? 0,
-        visits: (j['visits'] as num?)?.toInt() ?? 0,
-        notes: '${j['notes'] ?? ''}',
+  factory Customer.fromJson(Map<String, dynamic> json) => Customer(
+        id: json['id']?.toString() ?? '',
+        name: json['name']?.toString() ?? '',
+        phone: json['phone']?.toString() ?? '',
+        email: json['email']?.toString() ?? '',
+        points: (json['points'] as num?)?.toInt() ?? 0,
+        totalSpent: (json['totalSpent'] as num?)?.toDouble() ?? 0.0,
+        storeId: json['storeId']?.toString() ?? 'default',
+        updatedAtIso: json['updatedAtIso']?.toString(),
       );
 }
 
 class DiscountRule {
   final String id;
-  final String name;
-  final bool isPercent;
+  final String code;
+  final String label;
+  final bool isPercentage;
   final double value;
-  final String? promoCode;
-  final double minSubtotal;
-  bool active;
+  final bool active;
 
-  DiscountRule({
+  const DiscountRule({
     required this.id,
-    required this.name,
-    required this.isPercent,
+    required this.code,
+    required this.label,
+    required this.isPercentage,
     required this.value,
-    this.promoCode,
-    this.minSubtotal = 0,
     this.active = true,
   });
 
   Map<String, dynamic> toJson() => {
         'id': id,
-        'name': name,
-        'isPercent': isPercent,
+        'code': code,
+        'label': label,
+        'isPercentage': isPercentage,
         'value': value,
-        'promoCode': promoCode,
-        'minSubtotal': minSubtotal,
         'active': active,
       };
 
-  static DiscountRule fromJson(Map<String, dynamic> j) => DiscountRule(
-        id: '${j['id'] ?? ''}',
-        name: '${j['name'] ?? ''}',
-        isPercent: j['isPercent'] != false,
-        value: (j['value'] as num?)?.toDouble() ?? 0,
-        promoCode: j['promoCode'] == null ? null : '${j['promoCode']}',
-        minSubtotal: (j['minSubtotal'] as num?)?.toDouble() ?? 0,
-        active: j['active'] != false,
+  factory DiscountRule.fromJson(Map<String, dynamic> json) => DiscountRule(
+        id: json['id']?.toString() ?? '',
+        code: json['code']?.toString() ?? '',
+        label: json['label']?.toString() ?? '',
+        isPercentage: json['isPercentage'] as bool? ?? true,
+        value: (json['value'] as num?)?.toDouble() ?? 0.0,
+        active: json['active'] as bool? ?? true,
       );
 }
 
 class PaymentSplit {
   final String method;
   final double amount;
-  final String reference;
+  final String? reference;
 
-  PaymentSplit({
+  const PaymentSplit({
     required this.method,
     required this.amount,
-    this.reference = '',
+    this.reference,
   });
 
   Map<String, dynamic> toJson() => {
@@ -688,688 +822,693 @@ class PaymentSplit {
         'reference': reference,
       };
 
-  static PaymentSplit fromJson(Map<String, dynamic> j) => PaymentSplit(
-        method: '${j['method'] ?? 'Cash'}',
-        amount: (j['amount'] as num?)?.toDouble() ?? 0,
-        reference: '${j['reference'] ?? ''}',
+  factory PaymentSplit.fromJson(Map<String, dynamic> json) => PaymentSplit(
+        method: json['method']?.toString() ?? 'Cash',
+        amount: (json['amount'] as num?)?.toDouble() ?? 0.0,
+        reference: json['reference']?.toString(),
       );
 }
 
 class SaleRecord {
   final String id;
-  final String storeId;
-  final DateTime timestamp;
-  final String cashierName;
-  final String orderType;
-  final String? tableOrBuzzer;
-  final Customer? customer;
+  final String dateIso;
   final List<CartItem> items;
   final double subtotal;
   final double discountAmount;
-  final double pointsRedeemedValue;
   final double taxAmount;
-  final double serviceCharge;
   final double total;
-  final double totalCost;
-  final List<PaymentSplit> payments;
+  final String paymentMethod;
+  final List<PaymentSplit> splits;
   final double amountTendered;
-  final double changeDue;
-  bool refunded;
-  String? refundReason;
-  DateTime? refundedAt;
+  final double changeAmount;
+  final String? customerId;
+  final String? customerName;
+  final String cashierName;
+  final String storeId;
+  final bool refunded;
+  final String? refundReason;
+  final String? refundedAtIso;
+  final bool syncedToCloud;
 
-  SaleRecord({
+  const SaleRecord({
     required this.id,
-    required this.storeId,
-    required this.timestamp,
-    required this.cashierName,
-    required this.orderType,
-    this.tableOrBuzzer,
-    this.customer,
+    required this.dateIso,
     required this.items,
     required this.subtotal,
     required this.discountAmount,
-    required this.pointsRedeemedValue,
     required this.taxAmount,
-    required this.serviceCharge,
     required this.total,
-    required this.totalCost,
-    required this.payments,
-    required this.amountTendered,
-    required this.changeDue,
+    required this.paymentMethod,
+    this.splits = const [],
+    this.amountTendered = 0.0,
+    this.changeAmount = 0.0,
+    this.customerId,
+    this.customerName,
+    this.cashierName = 'Cashier',
+    this.storeId = 'default',
     this.refunded = false,
     this.refundReason,
-    this.refundedAt,
+    this.refundedAtIso,
+    this.syncedToCloud = false,
   });
 
-  double get grossProfit => total - taxAmount - totalCost;
-  String get primaryPaymentMethod =>
-      payments.length > 1 ? 'Split (${payments.length})' : payments.first.method;
+  SaleRecord copyWith({
+    String? id,
+    String? dateIso,
+    List<CartItem>? items,
+    double? subtotal,
+    double? discountAmount,
+    double? taxAmount,
+    double? total,
+    String? paymentMethod,
+    List<PaymentSplit>? splits,
+    double? amountTendered,
+    double? changeAmount,
+    String? customerId,
+    String? customerName,
+    String? cashierName,
+    String? storeId,
+    bool? refunded,
+    String? refundReason,
+    String? refundedAtIso,
+    bool? syncedToCloud,
+  }) {
+    return SaleRecord(
+      id: id ?? this.id,
+      dateIso: dateIso ?? this.dateIso,
+      items: items ?? this.items,
+      subtotal: subtotal ?? this.subtotal,
+      discountAmount: discountAmount ?? this.discountAmount,
+      taxAmount: taxAmount ?? this.taxAmount,
+      total: total ?? this.total,
+      paymentMethod: paymentMethod ?? this.paymentMethod,
+      splits: splits ?? this.splits,
+      amountTendered: amountTendered ?? this.amountTendered,
+      changeAmount: changeAmount ?? this.changeAmount,
+      customerId: customerId ?? this.customerId,
+      customerName: customerName ?? this.customerName,
+      cashierName: cashierName ?? this.cashierName,
+      storeId: storeId ?? this.storeId,
+      refunded: refunded ?? this.refunded,
+      refundReason: refundReason ?? this.refundReason,
+      refundedAtIso: refundedAtIso ?? this.refundedAtIso,
+      syncedToCloud: syncedToCloud ?? this.syncedToCloud,
+    );
+  }
 
   Map<String, dynamic> toJson() => {
         'id': id,
-        'storeId': storeId,
-        'timestamp': timestamp.toIso8601String(),
-        'cashierName': cashierName,
-        'orderType': orderType,
-        'tableOrBuzzer': tableOrBuzzer,
-        'customer': customer?.toJson(),
-        'items': items.map((e) => e.toJson()).toList(),
+        'dateIso': dateIso,
+        'items': items.map((i) => i.toJson()).toList(),
         'subtotal': subtotal,
         'discountAmount': discountAmount,
-        'pointsRedeemedValue': pointsRedeemedValue,
         'taxAmount': taxAmount,
-        'serviceCharge': serviceCharge,
         'total': total,
-        'totalCost': totalCost,
-        'payments': payments.map((p) => p.toJson()).toList(),
+        'paymentMethod': paymentMethod,
+        'splits': splits.map((s) => s.toJson()).toList(),
         'amountTendered': amountTendered,
-        'changeDue': changeDue,
+        'changeAmount': changeAmount,
+        'customerId': customerId,
+        'customerName': customerName,
+        'cashierName': cashierName,
+        'storeId': storeId,
         'refunded': refunded,
         'refundReason': refundReason,
-        'refundedAt': refundedAt?.toIso8601String(),
+        'refundedAtIso': refundedAtIso,
+        'syncedToCloud': syncedToCloud,
       };
 
-  static SaleRecord fromJson(Map<String, dynamic> j) => SaleRecord(
-        id: '${j['id'] ?? ''}',
-        storeId: '${j['storeId'] ?? 'store-1'}',
-        timestamp:
-            DateTime.tryParse('${j['timestamp'] ?? ''}') ?? DateTime.now(),
-        cashierName: '${j['cashierName'] ?? ''}',
-        orderType: '${j['orderType'] ?? 'Dine-In'}',
-        tableOrBuzzer:
-            j['tableOrBuzzer'] == null ? null : '${j['tableOrBuzzer']}',
-        customer: j['customer'] is Map
-            ? Customer.fromJson(
-                Map<String, dynamic>.from(j['customer'] as Map),
-              )
-            : null,
-        items: ((j['items'] as List?) ?? const [])
+  factory SaleRecord.fromJson(Map<String, dynamic> json) => SaleRecord(
+        id: json['id']?.toString() ?? '',
+        dateIso: json['dateIso']?.toString() ?? DateTime.now().toIso8601String(),
+        items: (json['items'] as List<dynamic>? ?? const [])
             .whereType()
-            .map((e) => CartItem.fromJson(Map<String, dynamic>.from(e)))
+            .map((m) => CartItem.fromJson(Map<String, dynamic>.from(m)))
             .toList(),
-        subtotal: (j['subtotal'] as num?)?.toDouble() ?? 0,
-        discountAmount: (j['discountAmount'] as num?)?.toDouble() ?? 0,
-        pointsRedeemedValue:
-            (j['pointsRedeemedValue'] as num?)?.toDouble() ?? 0,
-        taxAmount: (j['taxAmount'] as num?)?.toDouble() ?? 0,
-        serviceCharge: (j['serviceCharge'] as num?)?.toDouble() ?? 0,
-        total: (j['total'] as num?)?.toDouble() ?? 0,
-        totalCost: (j['totalCost'] as num?)?.toDouble() ?? 0,
-        payments: ((j['payments'] as List?) ?? const [])
+        subtotal: (json['subtotal'] as num?)?.toDouble() ?? 0.0,
+        discountAmount: (json['discountAmount'] as num?)?.toDouble() ?? 0.0,
+        taxAmount: (json['taxAmount'] as num?)?.toDouble() ?? 0.0,
+        total: (json['total'] as num?)?.toDouble() ?? 0.0,
+        paymentMethod: json['paymentMethod']?.toString() ?? 'Cash',
+        splits: (json['splits'] as List<dynamic>? ?? const [])
             .whereType()
-            .map((p) => PaymentSplit.fromJson(Map<String, dynamic>.from(p)))
+            .map((m) => PaymentSplit.fromJson(Map<String, dynamic>.from(m)))
             .toList(),
-        amountTendered: (j['amountTendered'] as num?)?.toDouble() ?? 0,
-        changeDue: (j['changeDue'] as num?)?.toDouble() ?? 0,
-        refunded: j['refunded'] == true,
-        refundReason:
-            j['refundReason'] == null ? null : '${j['refundReason']}',
-        refundedAt: j['refundedAt'] == null
-            ? null
-            : DateTime.tryParse('${j['refundedAt']}'),
+        amountTendered: (json['amountTendered'] as num?)?.toDouble() ?? 0.0,
+        changeAmount: (json['changeAmount'] as num?)?.toDouble() ?? 0.0,
+        customerId: json['customerId']?.toString(),
+        customerName: json['customerName']?.toString(),
+        cashierName: json['cashierName']?.toString() ?? 'Cashier',
+        storeId: json['storeId']?.toString() ?? 'default',
+        refunded: json['refunded'] as bool? ?? false,
+        refundReason: json['refundReason']?.toString(),
+        refundedAtIso: json['refundedAtIso']?.toString(),
+        syncedToCloud: json['syncedToCloud'] as bool? ?? false,
       );
 }
 
 class ParkedCart {
   final String id;
   final String label;
-  final String orderType;
-  final Customer? customer;
+  final String createdAtIso;
   final List<CartItem> items;
-  final DateTime savedAt;
-  final String? source;
-  final String? orderNote;
+  final String? customerId;
+  final String? discountCode;
+  final double manualDiscount;
+  final String storeId;
 
-  ParkedCart({
+  const ParkedCart({
     required this.id,
     required this.label,
-    required this.orderType,
-    this.customer,
+    required this.createdAtIso,
     required this.items,
-    required this.savedAt,
-    this.source,
-    this.orderNote,
+    this.customerId,
+    this.discountCode,
+    this.manualDiscount = 0.0,
+    this.storeId = 'default',
   });
 
-  double get total => items.fold(0, (s, i) => s + i.lineSubtotal);
+  double get total => items.fold<double>(0.0, (sum, i) => sum + i.lineTotal);
 
   Map<String, dynamic> toJson() => {
         'id': id,
         'label': label,
-        'orderType': orderType,
-        'customer': customer?.toJson(),
-        'items': items.map((e) => e.toJson()).toList(),
-        'savedAt': savedAt.toIso8601String(),
-        'source': source,
-        'orderNote': orderNote,
+        'createdAtIso': createdAtIso,
+        'items': items.map((i) => i.toJson()).toList(),
+        'customerId': customerId,
+        'discountCode': discountCode,
+        'manualDiscount': manualDiscount,
+        'storeId': storeId,
       };
 
-  static ParkedCart fromJson(Map<String, dynamic> j) => ParkedCart(
-        id: '${j['id'] ?? ''}',
-        label: '${j['label'] ?? 'Ticket'}',
-        orderType: '${j['orderType'] ?? 'Dine-In'}',
-        customer: j['customer'] is Map
-            ? Customer.fromJson(
-                Map<String, dynamic>.from(j['customer'] as Map),
-              )
-            : null,
-        items: ((j['items'] as List?) ?? const [])
+  factory ParkedCart.fromJson(Map<String, dynamic> json) => ParkedCart(
+        id: json['id']?.toString() ?? '',
+        label: json['label']?.toString() ?? 'Order',
+        createdAtIso: json['createdAtIso']?.toString() ?? DateTime.now().toIso8601String(),
+        items: (json['items'] as List<dynamic>? ?? const [])
             .whereType()
-            .map((e) => CartItem.fromJson(Map<String, dynamic>.from(e)))
+            .map((m) => CartItem.fromJson(Map<String, dynamic>.from(m)))
             .toList(),
-        savedAt: DateTime.tryParse('${j['savedAt'] ?? ''}') ?? DateTime.now(),
-        source: j['source'] == null ? null : '${j['source']}',
-        orderNote: j['orderNote'] == null ? null : '${j['orderNote']}',
+        customerId: json['customerId']?.toString(),
+        discountCode: json['discountCode']?.toString(),
+        manualDiscount: (json['manualDiscount'] as num?)?.toDouble() ?? 0.0,
+        storeId: json['storeId']?.toString() ?? 'default',
       );
 }
 
 class KitchenTicket {
   final String id;
   final String saleId;
-  final String orderType;
-  final String label;
-  final DateTime createdAt;
+  final String orderLabel;
+  final String createdAtIso;
   final List<CartItem> items;
-  String status;
+  final String status; // 'queued', 'preparing', 'ready', 'served'
+  final String storeId;
 
-  KitchenTicket({
+  const KitchenTicket({
     required this.id,
     required this.saleId,
-    required this.orderType,
-    required this.label,
-    required this.createdAt,
+    required this.orderLabel,
+    required this.createdAtIso,
     required this.items,
-    this.status = 'Queued',
+    this.status = 'queued',
+    this.storeId = 'default',
   });
+
+  KitchenTicket copyWith({
+    String? id,
+    String? saleId,
+    String? orderLabel,
+    String? createdAtIso,
+    List<CartItem>? items,
+    String? status,
+    String? storeId,
+  }) {
+    return KitchenTicket(
+      id: id ?? this.id,
+      saleId: saleId ?? this.saleId,
+      orderLabel: orderLabel ?? this.orderLabel,
+      createdAtIso: createdAtIso ?? this.createdAtIso,
+      items: items ?? this.items,
+      status: status ?? this.status,
+      storeId: storeId ?? this.storeId,
+    );
+  }
 
   Map<String, dynamic> toJson() => {
         'id': id,
         'saleId': saleId,
-        'orderType': orderType,
-        'label': label,
-        'createdAt': createdAt.toIso8601String(),
-        'items': items.map((e) => e.toJson()).toList(),
+        'orderLabel': orderLabel,
+        'createdAtIso': createdAtIso,
+        'items': items.map((i) => i.toJson()).toList(),
         'status': status,
+        'storeId': storeId,
       };
 
-  static KitchenTicket fromJson(Map<String, dynamic> j) => KitchenTicket(
-        id: '${j['id'] ?? ''}',
-        saleId: '${j['saleId'] ?? ''}',
-        orderType: '${j['orderType'] ?? 'Dine-In'}',
-        label: '${j['label'] ?? ''}',
-        createdAt:
-            DateTime.tryParse('${j['createdAt'] ?? ''}') ?? DateTime.now(),
-        items: ((j['items'] as List?) ?? const [])
+  factory KitchenTicket.fromJson(Map<String, dynamic> json) => KitchenTicket(
+        id: json['id']?.toString() ?? '',
+        saleId: json['saleId']?.toString() ?? '',
+        orderLabel: json['orderLabel']?.toString() ?? '',
+        createdAtIso: json['createdAtIso']?.toString() ?? DateTime.now().toIso8601String(),
+        items: (json['items'] as List<dynamic>? ?? const [])
             .whereType()
-            .map((e) => CartItem.fromJson(Map<String, dynamic>.from(e)))
+            .map((m) => CartItem.fromJson(Map<String, dynamic>.from(m)))
             .toList(),
-        status: '${j['status'] ?? 'Queued'}',
+        status: json['status']?.toString() ?? 'queued',
+        storeId: json['storeId']?.toString() ?? 'default',
       );
 }
 
-class CashDrawerMovement {
-  final DateTime timestamp;
-  final String type;
+class CashMovement {
+  final String id;
+  final String timestampIso;
+  final bool isCashIn;
   final double amount;
   final String reason;
-  final String user;
 
-  CashDrawerMovement({
-    required this.timestamp,
-    required this.type,
+  const CashMovement({
+    required this.id,
+    required this.timestampIso,
+    required this.isCashIn,
     required this.amount,
     required this.reason,
-    required this.user,
   });
 
   Map<String, dynamic> toJson() => {
-        'timestamp': timestamp.toIso8601String(),
-        'type': type,
+        'id': id,
+        'timestampIso': timestampIso,
+        'isCashIn': isCashIn,
         'amount': amount,
         'reason': reason,
-        'user': user,
       };
 
-  static CashDrawerMovement fromJson(Map<String, dynamic> j) =>
-      CashDrawerMovement(
-        timestamp:
-            DateTime.tryParse('${j['timestamp'] ?? ''}') ?? DateTime.now(),
-        type: '${j['type'] ?? 'Pay In'}',
-        amount: (j['amount'] as num?)?.toDouble() ?? 0,
-        reason: '${j['reason'] ?? ''}',
-        user: '${j['user'] ?? ''}',
+  factory CashMovement.fromJson(Map<String, dynamic> json) => CashMovement(
+        id: json['id']?.toString() ?? '',
+        timestampIso: json['timestampIso']?.toString() ?? DateTime.now().toIso8601String(),
+        isCashIn: json['isCashIn'] as bool? ?? true,
+        amount: (json['amount'] as num?)?.toDouble() ?? 0.0,
+        reason: json['reason']?.toString() ?? '',
       );
 }
 
 class ShiftSession {
   final String id;
-  final String storeId;
+  final String openedAtIso;
+  final String? closedAtIso;
   final String openedBy;
-  final DateTime openedAt;
+  final String? closedBy;
   final double openingFloat;
-  DateTime? closedAt;
-  String? closedBy;
-  double? countedCash;
-  final List<CashDrawerMovement> movements;
+  final double? countedCash;
+  final double? expectedCash;
+  final List<CashMovement> movements;
+  final String storeId;
+  final String updatedAtIso;
 
   ShiftSession({
     required this.id,
-    required this.storeId,
+    required this.openedAtIso,
+    this.closedAtIso,
     required this.openedBy,
-    required this.openedAt,
-    required this.openingFloat,
-    this.closedAt,
     this.closedBy,
+    required this.openingFloat,
     this.countedCash,
-    List<CashDrawerMovement>? movements,
-  }) : movements = movements ?? [];
+    this.expectedCash,
+    this.movements = const [],
+    this.storeId = 'default',
+    String? updatedAtIso,
+  }) : updatedAtIso = updatedAtIso ?? DateTime.now().toIso8601String();
 
-  bool get isOpen => closedAt == null;
+  bool get isOpen => closedAtIso == null;
 
-  double get netMovements => movements.fold(
-        0,
-        (s, m) => s + (m.type == 'Pay Out' ? -m.amount : m.amount),
+  double get cashMovementsNet => movements.fold<double>(
+        0.0,
+        (sum, m) => sum + (m.isCashIn ? m.amount : -m.amount),
       );
+
+  ShiftSession copyWith({
+    String? id,
+    String? openedAtIso,
+    String? closedAtIso,
+    String? openedBy,
+    String? closedBy,
+    double? openingFloat,
+    double? countedCash,
+    double? expectedCash,
+    List<CashMovement>? movements,
+    String? storeId,
+    String? updatedAtIso,
+  }) {
+    return ShiftSession(
+      id: id ?? this.id,
+      openedAtIso: openedAtIso ?? this.openedAtIso,
+      closedAtIso: closedAtIso ?? this.closedAtIso,
+      openedBy: openedBy ?? this.openedBy,
+      closedBy: closedBy ?? this.closedBy,
+      openingFloat: openingFloat ?? this.openingFloat,
+      countedCash: countedCash ?? this.countedCash,
+      expectedCash: expectedCash ?? this.expectedCash,
+      movements: movements ?? this.movements,
+      storeId: storeId ?? this.storeId,
+      updatedAtIso: updatedAtIso ?? DateTime.now().toIso8601String(),
+    );
+  }
 
   Map<String, dynamic> toJson() => {
         'id': id,
-        'storeId': storeId,
+        'openedAtIso': openedAtIso,
+        'closedAtIso': closedAtIso,
         'openedBy': openedBy,
-        'openedAt': openedAt.toIso8601String(),
-        'openingFloat': openingFloat,
-        'closedAt': closedAt?.toIso8601String(),
         'closedBy': closedBy,
+        'openingFloat': openingFloat,
         'countedCash': countedCash,
+        'expectedCash': expectedCash,
         'movements': movements.map((m) => m.toJson()).toList(),
+        'storeId': storeId,
+        'updatedAtIso': updatedAtIso,
       };
 
-  static ShiftSession fromJson(Map<String, dynamic> j) => ShiftSession(
-        id: '${j['id'] ?? ''}',
-        storeId: '${j['storeId'] ?? 'store-1'}',
-        openedBy: '${j['openedBy'] ?? ''}',
-        openedAt:
-            DateTime.tryParse('${j['openedAt'] ?? ''}') ?? DateTime.now(),
-        openingFloat: (j['openingFloat'] as num?)?.toDouble() ?? 0,
-        closedAt: j['closedAt'] == null
-            ? null
-            : DateTime.tryParse('${j['closedAt']}'),
-        closedBy: j['closedBy'] == null ? null : '${j['closedBy']}',
-        countedCash: (j['countedCash'] as num?)?.toDouble(),
-        movements: ((j['movements'] as List?) ?? const [])
+  factory ShiftSession.fromJson(Map<String, dynamic> json) => ShiftSession(
+        id: json['id']?.toString() ?? '',
+        openedAtIso: json['openedAtIso']?.toString() ?? DateTime.now().toIso8601String(),
+        closedAtIso: json['closedAtIso']?.toString(),
+        openedBy: json['openedBy']?.toString() ?? 'Cashier',
+        closedBy: json['closedBy']?.toString(),
+        openingFloat: (json['openingFloat'] as num?)?.toDouble() ?? 0.0,
+        countedCash: (json['countedCash'] as num?)?.toDouble(),
+        expectedCash: (json['expectedCash'] as num?)?.toDouble(),
+        movements: (json['movements'] as List<dynamic>? ?? const [])
             .whereType()
-            .map(
-              (m) => CashDrawerMovement.fromJson(Map<String, dynamic>.from(m)),
-            )
+            .map((m) => CashMovement.fromJson(Map<String, dynamic>.from(m)))
             .toList(),
+        storeId: json['storeId']?.toString() ?? 'default',
+        updatedAtIso: json['updatedAtIso']?.toString(),
       );
 }
 
 class StockAdjustment {
-  final DateTime timestamp;
+  final String id;
+  final String dateIso;
   final String productId;
   final String productName;
-  final int delta;
+  final double delta;
   final String reason;
-  final String user;
+  final String actorName;
+  final String storeId;
 
-  StockAdjustment({
-    required this.timestamp,
+  const StockAdjustment({
+    required this.id,
+    required this.dateIso,
     required this.productId,
     required this.productName,
     required this.delta,
     required this.reason,
-    required this.user,
-  });
-
-  Map<String, dynamic> toJson() => {
-        'timestamp': timestamp.toIso8601String(),
-        'productId': productId,
-        'productName': productName,
-        'delta': delta,
-        'reason': reason,
-        'user': user,
-      };
-
-  static StockAdjustment fromJson(Map<String, dynamic> j) => StockAdjustment(
-        timestamp:
-            DateTime.tryParse('${j['timestamp'] ?? ''}') ?? DateTime.now(),
-        productId: '${j['productId'] ?? ''}',
-        productName: '${j['productName'] ?? ''}',
-        delta: (j['delta'] as num?)?.toInt() ?? 0,
-        reason: '${j['reason'] ?? ''}',
-        user: '${j['user'] ?? ''}',
-      );
-}
-
-class Supplier {
-  final String id;
-  final String name;
-  final String contact;
-  final String phone;
-  final String email;
-  final String terms;
-
-  Supplier({
-    required this.id,
-    required this.name,
-    required this.contact,
-    required this.phone,
-    this.email = '',
-    this.terms = 'Net 15',
+    required this.actorName,
+    this.storeId = 'default',
   });
 
   Map<String, dynamic> toJson() => {
         'id': id,
-        'name': name,
-        'contact': contact,
-        'phone': phone,
-        'email': email,
-        'terms': terms,
+        'dateIso': dateIso,
+        'productId': productId,
+        'productName': productName,
+        'delta': delta,
+        'reason': reason,
+        'actorName': actorName,
+        'storeId': storeId,
       };
 
-  static Supplier fromJson(Map<String, dynamic> j) => Supplier(
-        id: '${j['id'] ?? ''}',
-        name: '${j['name'] ?? ''}',
-        contact: '${j['contact'] ?? ''}',
-        phone: '${j['phone'] ?? ''}',
-        email: '${j['email'] ?? ''}',
-        terms: '${j['terms'] ?? 'Net 15'}',
+  factory StockAdjustment.fromJson(Map<String, dynamic> json) => StockAdjustment(
+        id: json['id']?.toString() ?? '',
+        dateIso: json['dateIso']?.toString() ?? DateTime.now().toIso8601String(),
+        productId: json['productId']?.toString() ?? '',
+        productName: json['productName']?.toString() ?? '',
+        delta: (json['delta'] as num?)?.toDouble() ?? 0.0,
+        reason: json['reason']?.toString() ?? '',
+        actorName: json['actorName']?.toString() ?? '',
+        storeId: json['storeId']?.toString() ?? 'default',
       );
 }
 
-class PurchaseOrderLine {
+class PurchaseOrderItem {
   final String productId;
   final String productName;
-  final int qtyOrdered;
-  int qtyReceived;
+  final double quantity;
   final double unitCost;
 
-  PurchaseOrderLine({
+  const PurchaseOrderItem({
     required this.productId,
     required this.productName,
-    required this.qtyOrdered,
-    this.qtyReceived = 0,
+    required this.quantity,
     required this.unitCost,
   });
+
+  double get lineTotal => quantity * unitCost;
 
   Map<String, dynamic> toJson() => {
         'productId': productId,
         'productName': productName,
-        'qtyOrdered': qtyOrdered,
-        'qtyReceived': qtyReceived,
+        'quantity': quantity,
         'unitCost': unitCost,
       };
 
-  static PurchaseOrderLine fromJson(Map<String, dynamic> j) =>
-      PurchaseOrderLine(
-        productId: '${j['productId'] ?? ''}',
-        productName: '${j['productName'] ?? ''}',
-        qtyOrdered: (j['qtyOrdered'] as num?)?.toInt() ?? 0,
-        qtyReceived: (j['qtyReceived'] as num?)?.toInt() ?? 0,
-        unitCost: (j['unitCost'] as num?)?.toDouble() ?? 0,
+  factory PurchaseOrderItem.fromJson(Map<String, dynamic> json) => PurchaseOrderItem(
+        productId: json['productId']?.toString() ?? '',
+        productName: json['productName']?.toString() ?? '',
+        quantity: (json['quantity'] as num?)?.toDouble() ?? 0.0,
+        unitCost: (json['unitCost'] as num?)?.toDouble() ?? 0.0,
       );
 }
 
 class PurchaseOrder {
   final String id;
-  final String supplierId;
   final String supplierName;
-  final DateTime createdAt;
-  String status;
-  final List<PurchaseOrderLine> lines;
+  final String createdAtIso;
+  final String? receivedAtIso;
+  final String status; // 'draft', 'ordered', 'received'
+  final List<PurchaseOrderItem> items;
+  final String storeId;
 
-  PurchaseOrder({
+  const PurchaseOrder({
     required this.id,
-    required this.supplierId,
     required this.supplierName,
-    required this.createdAt,
-    this.status = 'Ordered',
-    required this.lines,
+    required this.createdAtIso,
+    this.receivedAtIso,
+    this.status = 'ordered',
+    required this.items,
+    this.storeId = 'default',
   });
 
-  double get totalCost =>
-      lines.fold(0, (s, l) => s + l.qtyOrdered * l.unitCost);
+  double get totalCost => items.fold<double>(0.0, (sum, i) => sum + i.lineTotal);
+
+  PurchaseOrder copyWith({
+    String? id,
+    String? supplierName,
+    String? createdAtIso,
+    String? receivedAtIso,
+    String? status,
+    List<PurchaseOrderItem>? items,
+    String? storeId,
+  }) {
+    return PurchaseOrder(
+      id: id ?? this.id,
+      supplierName: supplierName ?? this.supplierName,
+      createdAtIso: createdAtIso ?? this.createdAtIso,
+      receivedAtIso: receivedAtIso ?? this.receivedAtIso,
+      status: status ?? this.status,
+      items: items ?? this.items,
+      storeId: storeId ?? this.storeId,
+    );
+  }
 
   Map<String, dynamic> toJson() => {
         'id': id,
-        'supplierId': supplierId,
         'supplierName': supplierName,
-        'createdAt': createdAt.toIso8601String(),
+        'createdAtIso': createdAtIso,
+        'receivedAtIso': receivedAtIso,
         'status': status,
-        'lines': lines.map((l) => l.toJson()).toList(),
+        'items': items.map((i) => i.toJson()).toList(),
+        'storeId': storeId,
       };
 
-  static PurchaseOrder fromJson(Map<String, dynamic> j) => PurchaseOrder(
-        id: '${j['id'] ?? ''}',
-        supplierId: '${j['supplierId'] ?? ''}',
-        supplierName: '${j['supplierName'] ?? ''}',
-        createdAt:
-            DateTime.tryParse('${j['createdAt'] ?? ''}') ?? DateTime.now(),
-        status: '${j['status'] ?? 'Ordered'}',
-        lines: ((j['lines'] as List?) ?? const [])
+  factory PurchaseOrder.fromJson(Map<String, dynamic> json) => PurchaseOrder(
+        id: json['id']?.toString() ?? '',
+        supplierName: json['supplierName']?.toString() ?? '',
+        createdAtIso: json['createdAtIso']?.toString() ?? DateTime.now().toIso8601String(),
+        receivedAtIso: json['receivedAtIso']?.toString(),
+        status: json['status']?.toString() ?? 'ordered',
+        items: (json['items'] as List<dynamic>? ?? const [])
             .whereType()
-            .map(
-              (l) => PurchaseOrderLine.fromJson(Map<String, dynamic>.from(l)),
-            )
+            .map((m) => PurchaseOrderItem.fromJson(Map<String, dynamic>.from(m)))
             .toList(),
+        storeId: json['storeId']?.toString() ?? 'default',
       );
 }
 
 class PrinterDevice {
   final String id;
-  String name;
-  String interfaceType;
-  String address;
-  String role;
-  int paperWidthMm;
-  bool autoCut;
-  bool openCashDrawer;
-  bool enabled;
+  final String name;
+  final String connectionType; // 'bluetooth', 'network', 'usb'
+  final String address; // MAC address or IP:port
+  final int paperWidthMm; // 58 or 80
+  final String role; // 'receipt', 'kitchen', 'both'
+  final bool enabled;
 
-  PrinterDevice({
+  const PrinterDevice({
     required this.id,
     required this.name,
-    required this.interfaceType,
+    this.connectionType = 'bluetooth',
     required this.address,
-    required this.role,
-    this.paperWidthMm = 58,
-    this.autoCut = true,
-    this.openCashDrawer = true,
+    this.paperWidthMm = 80,
+    this.role = 'receipt',
     this.enabled = true,
   });
+
+  PrinterDevice copyWith({
+    String? id,
+    String? name,
+    String? connectionType,
+    String? address,
+    int? paperWidthMm,
+    String? role,
+    bool? enabled,
+  }) {
+    return PrinterDevice(
+      id: id ?? this.id,
+      name: name ?? this.name,
+      connectionType: connectionType ?? this.connectionType,
+      address: address ?? this.address,
+      paperWidthMm: paperWidthMm ?? this.paperWidthMm,
+      role: role ?? this.role,
+      enabled: enabled ?? this.enabled,
+    );
+  }
 
   Map<String, dynamic> toJson() => {
         'id': id,
         'name': name,
-        'interfaceType': interfaceType,
+        'connectionType': connectionType,
         'address': address,
-        'role': role,
         'paperWidthMm': paperWidthMm,
-        'autoCut': autoCut,
-        'openCashDrawer': openCashDrawer,
+        'role': role,
         'enabled': enabled,
       };
 
-  static PrinterDevice fromJson(Map<String, dynamic> j) => PrinterDevice(
-        id: '${j['id'] ?? ''}',
-        name: '${j['name'] ?? ''}',
-        interfaceType: '${j['interfaceType'] ?? 'Bluetooth'}',
-        address: '${j['address'] ?? ''}',
-        role: '${j['role'] ?? 'Receipt + Drawer'}',
-        paperWidthMm: (j['paperWidthMm'] as num?)?.toInt() ?? 58,
-        autoCut: j['autoCut'] != false,
-        openCashDrawer: j['openCashDrawer'] != false,
-        enabled: j['enabled'] != false,
-      );
-}
-
-class AuditLogEntry {
-  final DateTime timestamp;
-  final String user;
-  final String action;
-  final String detail;
-
-  AuditLogEntry({
-    required this.timestamp,
-    required this.user,
-    required this.action,
-    required this.detail,
-  });
-
-  Map<String, dynamic> toJson() => {
-        'timestamp': timestamp.toIso8601String(),
-        'user': user,
-        'action': action,
-        'detail': detail,
-      };
-
-  static AuditLogEntry fromJson(Map<String, dynamic> j) => AuditLogEntry(
-        timestamp:
-            DateTime.tryParse('${j['timestamp'] ?? ''}') ?? DateTime.now(),
-        user: '${j['user'] ?? ''}',
-        action: '${j['action'] ?? ''}',
-        detail: '${j['detail'] ?? ''}',
+  factory PrinterDevice.fromJson(Map<String, dynamic> json) => PrinterDevice(
+        id: json['id']?.toString() ?? '',
+        name: json['name']?.toString() ?? 'Thermal Printer',
+        connectionType: json['connectionType']?.toString() ?? 'bluetooth',
+        address: json['address']?.toString() ?? '',
+        paperWidthMm: (json['paperWidthMm'] as num?)?.toInt() ?? 80,
+        role: json['role']?.toString() ?? 'receipt',
+        enabled: json['enabled'] as bool? ?? true,
       );
 }
 
 class IntegrationSettings {
-  bool mayaEnabled;
-  String mayaEnvironment;
-  String mayaPublicKey;
-  String mayaSecretKey;
-  String mayaWebhookSecret;
+  final bool mayaEnabled;
+  final String mayaPublicKey;
+  final String mayaSecretKey;
+  final bool ecpayEnabled;
+  final String ecpayMerchantId;
+  final String ecpayAesKey;
+  final bool gcashEnabled;
+  final String gcashMerchantId;
 
-  bool ecpayEnabled;
-  String ecpayMerchantId;
-  String ecpayTerminalId;
-  String ecpaySecretKey;
-  String ecpayCallbackUrl;
-
-  bool gcashEnabled;
-  String gcashAppId;
-  String gcashMerchantId;
-  String gcashPublicKey;
-  String gcashPrivateKey;
-
-  IntegrationSettings({
-    this.mayaEnabled = true,
-    this.mayaEnvironment = 'Sandbox',
+  const IntegrationSettings({
+    this.mayaEnabled = false,
     this.mayaPublicKey = '',
     this.mayaSecretKey = '',
-    this.mayaWebhookSecret = '',
-    this.ecpayEnabled = true,
+    this.ecpayEnabled = false,
     this.ecpayMerchantId = '',
-    this.ecpayTerminalId = '',
-    this.ecpaySecretKey = '',
-    this.ecpayCallbackUrl = '',
-    this.gcashEnabled = true,
-    this.gcashAppId = '',
+    this.ecpayAesKey = '',
+    this.gcashEnabled = false,
     this.gcashMerchantId = '',
-    this.gcashPublicKey = '',
-    this.gcashPrivateKey = '',
   });
+
+  IntegrationSettings copyWith({
+    bool? mayaEnabled,
+    String? mayaPublicKey,
+    String? mayaSecretKey,
+    bool? ecpayEnabled,
+    String? ecpayMerchantId,
+    String? ecpayAesKey,
+    bool? gcashEnabled,
+    String? gcashMerchantId,
+  }) {
+    return IntegrationSettings(
+      mayaEnabled: mayaEnabled ?? this.mayaEnabled,
+      mayaPublicKey: mayaPublicKey ?? this.mayaPublicKey,
+      mayaSecretKey: mayaSecretKey ?? this.mayaSecretKey,
+      ecpayEnabled: ecpayEnabled ?? this.ecpayEnabled,
+      ecpayMerchantId: ecpayMerchantId ?? this.ecpayMerchantId,
+      ecpayAesKey: ecpayAesKey ?? this.ecpayAesKey,
+      gcashEnabled: gcashEnabled ?? this.gcashEnabled,
+      gcashMerchantId: gcashMerchantId ?? this.gcashMerchantId,
+    );
+  }
 
   Map<String, dynamic> toJson() => {
         'mayaEnabled': mayaEnabled,
-        'mayaEnvironment': mayaEnvironment,
         'mayaPublicKey': mayaPublicKey,
         'mayaSecretKey': mayaSecretKey,
-        'mayaWebhookSecret': mayaWebhookSecret,
         'ecpayEnabled': ecpayEnabled,
         'ecpayMerchantId': ecpayMerchantId,
-        'ecpayTerminalId': ecpayTerminalId,
-        'ecpaySecretKey': ecpaySecretKey,
-        'ecpayCallbackUrl': ecpayCallbackUrl,
+        'ecpayAesKey': ecpayAesKey,
         'gcashEnabled': gcashEnabled,
-        'gcashAppId': gcashAppId,
         'gcashMerchantId': gcashMerchantId,
-        'gcashPublicKey': gcashPublicKey,
-        'gcashPrivateKey': gcashPrivateKey,
       };
 
-  static IntegrationSettings fromJson(Map<String, dynamic> j) =>
-      IntegrationSettings(
-        mayaEnabled: j['mayaEnabled'] != false,
-        mayaEnvironment: '${j['mayaEnvironment'] ?? 'Sandbox'}',
-        mayaPublicKey: '${j['mayaPublicKey'] ?? ''}',
-        mayaSecretKey: '${j['mayaSecretKey'] ?? ''}',
-        mayaWebhookSecret: '${j['mayaWebhookSecret'] ?? ''}',
-        ecpayEnabled: j['ecpayEnabled'] != false,
-        ecpayMerchantId: '${j['ecpayMerchantId'] ?? ''}',
-        ecpayTerminalId: '${j['ecpayTerminalId'] ?? ''}',
-        ecpaySecretKey: '${j['ecpaySecretKey'] ?? ''}',
-        ecpayCallbackUrl: '${j['ecpayCallbackUrl'] ?? ''}',
-        gcashEnabled: j['gcashEnabled'] != false,
-        gcashAppId: '${j['gcashAppId'] ?? ''}',
-        gcashMerchantId: '${j['gcashMerchantId'] ?? ''}',
-        gcashPublicKey: '${j['gcashPublicKey'] ?? ''}',
-        gcashPrivateKey: '${j['gcashPrivateKey'] ?? ''}',
+  factory IntegrationSettings.fromJson(Map<String, dynamic> json) => IntegrationSettings(
+        mayaEnabled: json['mayaEnabled'] as bool? ?? false,
+        mayaPublicKey: json['mayaPublicKey']?.toString() ?? '',
+        mayaSecretKey: json['mayaSecretKey']?.toString() ?? '',
+        ecpayEnabled: json['ecpayEnabled'] as bool? ?? false,
+        ecpayMerchantId: json['ecpayMerchantId']?.toString() ?? '',
+        ecpayAesKey: json['ecpayAesKey']?.toString() ?? '',
+        gcashEnabled: json['gcashEnabled'] as bool? ?? false,
+        gcashMerchantId: json['gcashMerchantId']?.toString() ?? '',
       );
 }
 
 class StorageSettings {
-  String provider;
-  String region;
-  String bucket;
-  String endpointUrl;
-  String accessKeyId;
-  String secretAccessKey;
-  double pricePerGbMonthly;
-  bool autoArchiveClosedShifts;
-  bool autoBackupReceipts;
-  int localTransactionCount;
-  DateTime? lastSyncAt;
-  String lastSyncStatus;
+  final int storageQuotaMb;
+  final double storageUsedMb;
+  final String? lastQuotaUpdateIso;
+  final String? updatedAtIso;
 
   StorageSettings({
-    this.provider = 'Firebase Firestore',
-    this.region = 'ap-southeast-1 (Singapore)',
-    this.bucket = 'zirtech-pos-primary',
-    this.endpointUrl = 'https://firestore.googleapis.com/v1/projects/zirtech-pos',
-    this.accessKeyId = '',
-    this.secretAccessKey = '',
-    this.pricePerGbMonthly = 35.0,
-    this.autoArchiveClosedShifts = true,
-    this.autoBackupReceipts = true,
-    this.localTransactionCount = 0,
-    this.lastSyncAt,
-    this.lastSyncStatus = 'Connected · Live sync active',
-  });
+    this.storageQuotaMb = 500,
+    this.storageUsedMb = 0.0,
+    this.lastQuotaUpdateIso,
+    String? updatedAtIso,
+  }) : updatedAtIso = updatedAtIso ?? DateTime.now().toIso8601String();
+
+  StorageSettings copyWith({
+    int? storageQuotaMb,
+    double? storageUsedMb,
+    String? lastQuotaUpdateIso,
+    String? updatedAtIso,
+  }) {
+    return StorageSettings(
+      storageQuotaMb: storageQuotaMb ?? this.storageQuotaMb,
+      storageUsedMb: storageUsedMb ?? this.storageUsedMb,
+      lastQuotaUpdateIso: lastQuotaUpdateIso ?? this.lastQuotaUpdateIso,
+      updatedAtIso: updatedAtIso ?? DateTime.now().toIso8601String(),
+    );
+  }
 
   Map<String, dynamic> toJson() => {
-        'provider': provider,
-        'region': region,
-        'bucket': bucket,
-        'endpointUrl': endpointUrl,
-        'accessKeyId': accessKeyId,
-        'secretAccessKey': secretAccessKey,
-        'pricePerGbMonthly': pricePerGbMonthly,
-        'autoArchiveClosedShifts': autoArchiveClosedShifts,
-        'autoBackupReceipts': autoBackupReceipts,
-        'localTransactionCount': localTransactionCount,
-        'lastSyncAt': lastSyncAt?.toIso8601String(),
-        'lastSyncStatus': lastSyncStatus,
+        'storageQuotaMb': storageQuotaMb,
+        'storageUsedMb': storageUsedMb,
+        'lastQuotaUpdateIso': lastQuotaUpdateIso,
+        'updatedAtIso': updatedAtIso,
       };
 
-  static StorageSettings fromJson(Map<String, dynamic> j) => StorageSettings(
-        provider: '${j['provider'] ?? 'Firebase Firestore'}',
-        region: '${j['region'] ?? 'ap-southeast-1 (Singapore)'}',
-        bucket: '${j['bucket'] ?? 'zirtech-pos-primary'}',
-        endpointUrl:
-            '${j['endpointUrl'] ?? 'https://firestore.googleapis.com/v1/projects/zirtech-pos'}',
-        accessKeyId: '${j['accessKeyId'] ?? ''}',
-        secretAccessKey: '${j['secretAccessKey'] ?? ''}',
-        pricePerGbMonthly: (j['pricePerGbMonthly'] as num?)?.toDouble() ?? 35.0,
-        autoArchiveClosedShifts: j['autoArchiveClosedShifts'] != false,
-        autoBackupReceipts: j['autoBackupReceipts'] != false,
-        localTransactionCount:
-            (j['localTransactionCount'] as num?)?.toInt() ?? 0,
-        lastSyncAt: j['lastSyncAt'] == null
-            ? null
-            : DateTime.tryParse('${j['lastSyncAt']}'),
-        lastSyncStatus:
-            '${j['lastSyncStatus'] ?? 'Connected · Live sync active'}',
+  factory StorageSettings.fromJson(Map<String, dynamic> json) => StorageSettings(
+        storageQuotaMb: (json['storageQuotaMb'] as num?)?.toInt() ?? 500,
+        storageUsedMb: (json['storageUsedMb'] as num?)?.toDouble() ?? 0.0,
+        lastQuotaUpdateIso: json['lastQuotaUpdateIso']?.toString(),
+        updatedAtIso: json['updatedAtIso']?.toString(),
       );
 }
 
@@ -1378,3408 +1517,1331 @@ class StoragePaymentRequest {
   final String storeId;
   final String storeName;
   final String ownerName;
-  final String ownerEmail;
-  final String referenceCode;
-  final double requestedGb;
-  final double amount;
+  final int requestedQuotaMb;
+  final double amountPhp;
   final String paymentMethod;
-  final String? receiptImagePath;
-  final String? receiptImageBase64;
-  final DateTime submittedAt;
-  String status;
-  String? adminNote;
-  DateTime? reviewedAt;
+  final String referenceNumber;
+  final String status; // 'pending', 'approved', 'rejected'
+  final String createdAtIso;
+  final String? reviewedAtIso;
+  final String? reviewedBy;
+  final String updatedAtIso;
 
   StoragePaymentRequest({
     required this.id,
     required this.storeId,
     required this.storeName,
-    this.ownerName = '',
-    this.ownerEmail = '',
-    this.referenceCode = '',
-    required this.requestedGb,
-    required this.amount,
+    required this.ownerName,
+    required this.requestedQuotaMb,
+    required this.amountPhp,
     required this.paymentMethod,
-    this.receiptImagePath,
-    this.receiptImageBase64,
-    required this.submittedAt,
-    this.status = 'Pending',
-    this.adminNote,
-    this.reviewedAt,
-  });
+    required this.referenceNumber,
+    this.status = 'pending',
+    required this.createdAtIso,
+    this.reviewedAtIso,
+    this.reviewedBy,
+    String? updatedAtIso,
+  }) : updatedAtIso = updatedAtIso ?? createdAtIso;
+
+  StoragePaymentRequest copyWith({
+    String? id,
+    String? storeId,
+    String? storeName,
+    String? ownerName,
+    int? requestedQuotaMb,
+    double? amountPhp,
+    String? paymentMethod,
+    String? referenceNumber,
+    String? status,
+    String? createdAtIso,
+    String? reviewedAtIso,
+    String? reviewedBy,
+    String? updatedAtIso,
+  }) {
+    return StoragePaymentRequest(
+      id: id ?? this.id,
+      storeId: storeId ?? this.storeId,
+      storeName: storeName ?? this.storeName,
+      ownerName: ownerName ?? this.ownerName,
+      requestedQuotaMb: requestedQuotaMb ?? this.requestedQuotaMb,
+      amountPhp: amountPhp ?? this.amountPhp,
+      paymentMethod: paymentMethod ?? this.paymentMethod,
+      referenceNumber: referenceNumber ?? this.referenceNumber,
+      status: status ?? this.status,
+      createdAtIso: createdAtIso ?? this.createdAtIso,
+      reviewedAtIso: reviewedAtIso ?? this.reviewedAtIso,
+      reviewedBy: reviewedBy ?? this.reviewedBy,
+      updatedAtIso: updatedAtIso ?? DateTime.now().toIso8601String(),
+    );
+  }
 
   Map<String, dynamic> toJson() => {
         'id': id,
         'storeId': storeId,
         'storeName': storeName,
         'ownerName': ownerName,
-        'ownerEmail': ownerEmail,
-        'referenceCode': referenceCode,
-        'requestedGb': requestedGb,
-        'amount': amount,
+        'requestedQuotaMb': requestedQuotaMb,
+        'amountPhp': amountPhp,
         'paymentMethod': paymentMethod,
-        'receiptImagePath': receiptImagePath,
-        'receiptImageBase64': receiptImageBase64,
-        'submittedAt': submittedAt.toIso8601String(),
+        'referenceNumber': referenceNumber,
         'status': status,
-        'adminNote': adminNote,
-        'reviewedAt': reviewedAt?.toIso8601String(),
+        'createdAtIso': createdAtIso,
+        'reviewedAtIso': reviewedAtIso,
+        'reviewedBy': reviewedBy,
+        'updatedAtIso': updatedAtIso,
       };
 
-  static StoragePaymentRequest fromJson(Map<String, dynamic> j) =>
-      StoragePaymentRequest(
-        id: '${j['id'] ?? ''}',
-        storeId: '${j['storeId'] ?? ''}',
-        storeName: '${j['storeName'] ?? ''}',
-        ownerName: '${j['ownerName'] ?? ''}',
-        ownerEmail: '${j['ownerEmail'] ?? ''}',
-        referenceCode: '${j['referenceCode'] ?? ''}',
-        requestedGb: (j['requestedGb'] as num?)?.toDouble() ?? 1.0,
-        amount: (j['amount'] as num?)?.toDouble() ?? 0,
-        paymentMethod: '${j['paymentMethod'] ?? 'GCash'}',
-        receiptImagePath:
-            j['receiptImagePath'] == null ? null : '${j['receiptImagePath']}',
-        receiptImageBase64: j['receiptImageBase64'] == null
-            ? null
-            : '${j['receiptImageBase64']}',
-        submittedAt:
-            DateTime.tryParse('${j['submittedAt'] ?? ''}') ?? DateTime.now(),
-        status: '${j['status'] ?? 'Pending'}',
-        adminNote: j['adminNote'] == null ? null : '${j['adminNote']}',
-        reviewedAt: j['reviewedAt'] == null
-            ? null
-            : DateTime.tryParse('${j['reviewedAt']}'),
+  factory StoragePaymentRequest.fromJson(Map<String, dynamic> json) => StoragePaymentRequest(
+        id: json['id']?.toString() ?? '',
+        storeId: json['storeId']?.toString() ?? 'default',
+        storeName: json['storeName']?.toString() ?? 'Store',
+        ownerName: json['ownerName']?.toString() ?? '',
+        requestedQuotaMb: (json['requestedQuotaMb'] as num?)?.toInt() ?? 500,
+        amountPhp: (json['amountPhp'] as num?)?.toDouble() ?? 0.0,
+        paymentMethod: json['paymentMethod']?.toString() ?? 'GCash',
+        referenceNumber: json['referenceNumber']?.toString() ?? '',
+        status: json['status']?.toString() ?? 'pending',
+        createdAtIso: json['createdAtIso']?.toString() ?? DateTime.now().toIso8601String(),
+        reviewedAtIso: json['reviewedAtIso']?.toString(),
+        reviewedBy: json['reviewedBy']?.toString(),
+        updatedAtIso: json['updatedAtIso']?.toString(),
       );
 }
 
 class GeneratedLicense {
   final String key;
-  final String planName;
+  final String label;
+  final String storeName;
+  final String storeId;
   final int durationDays;
-  final DateTime createdAt;
-  String? assignedStoreId;
-  String? assignedStoreName;
-  DateTime? redeemedAt;
-  DateTime? expiresAt;
+  final String createdAtIso;
+  final String expiresAtIso;
+  final String? redeemedByUsername;
+  final String? redeemedAtIso;
+  final String updatedAtIso;
 
   GeneratedLicense({
     required this.key,
-    required this.planName,
+    required this.label,
+    required this.storeName,
+    required this.storeId,
     required this.durationDays,
-    required this.createdAt,
-    this.assignedStoreId,
-    this.assignedStoreName,
-    this.redeemedAt,
-    this.expiresAt,
-  });
+    required this.createdAtIso,
+    required this.expiresAtIso,
+    this.redeemedByUsername,
+    this.redeemedAtIso,
+    String? updatedAtIso,
+  }) : updatedAtIso = updatedAtIso ?? createdAtIso;
 
-  bool get isRedeemed => redeemedAt != null;
-  bool get isExpired => expiresAt != null && DateTime.now().isAfter(expiresAt!);
+  bool get isRedeemed => redeemedByUsername != null && redeemedByUsername!.isNotEmpty;
+
+  bool get isExpired {
+    final dt = DateTime.tryParse(expiresAtIso);
+    if (dt == null) return false;
+    return DateTime.now().isAfter(dt);
+  }
+
+  GeneratedLicense copyWith({
+    String? key,
+    String? label,
+    String? storeName,
+    String? storeId,
+    int? durationDays,
+    String? createdAtIso,
+    String? expiresAtIso,
+    String? redeemedByUsername,
+    String? redeemedAtIso,
+    String? updatedAtIso,
+  }) {
+    return GeneratedLicense(
+      key: key ?? this.key,
+      label: label ?? this.label,
+      storeName: storeName ?? this.storeName,
+      storeId: storeId ?? this.storeId,
+      durationDays: durationDays ?? this.durationDays,
+      createdAtIso: createdAtIso ?? this.createdAtIso,
+      expiresAtIso: expiresAtIso ?? this.expiresAtIso,
+      redeemedByUsername: redeemedByUsername ?? this.redeemedByUsername,
+      redeemedAtIso: redeemedAtIso ?? this.redeemedAtIso,
+      updatedAtIso: updatedAtIso ?? DateTime.now().toIso8601String(),
+    );
+  }
 
   Map<String, dynamic> toJson() => {
         'key': key,
-        'planName': planName,
+        'label': label,
+        'storeName': storeName,
+        'storeId': storeId,
         'durationDays': durationDays,
-        'createdAt': createdAt.toIso8601String(),
-        'assignedStoreId': assignedStoreId,
-        'assignedStoreName': assignedStoreName,
-        'redeemedAt': redeemedAt?.toIso8601String(),
-        'expiresAt': expiresAt?.toIso8601String(),
+        'createdAtIso': createdAtIso,
+        'expiresAtIso': expiresAtIso,
+        'redeemedByUsername': redeemedByUsername,
+        'redeemedAtIso': redeemedAtIso,
+        'updatedAtIso': updatedAtIso,
       };
 
-  static GeneratedLicense fromJson(Map<String, dynamic> j) => GeneratedLicense(
-        key: '${j['key'] ?? ''}',
-        planName: '${j['planName'] ?? 'Monthly'}',
-        durationDays: (j['durationDays'] as num?)?.toInt() ?? 30,
-        createdAt:
-            DateTime.tryParse('${j['createdAt'] ?? ''}') ?? DateTime.now(),
-        assignedStoreId:
-            j['assignedStoreId'] == null ? null : '${j['assignedStoreId']}',
-        assignedStoreName: j['assignedStoreName'] == null
-            ? null
-            : '${j['assignedStoreName']}',
-        redeemedAt: j['redeemedAt'] == null
-            ? null
-            : DateTime.tryParse('${j['redeemedAt']}'),
-        expiresAt: j['expiresAt'] == null
-            ? null
-            : DateTime.tryParse('${j['expiresAt']}'),
+  factory GeneratedLicense.fromJson(Map<String, dynamic> json) => GeneratedLicense(
+        key: json['key']?.toString() ?? '',
+        label: json['label']?.toString() ?? '',
+        storeName: json['storeName']?.toString() ?? '',
+        storeId: json['storeId']?.toString() ?? 'default',
+        durationDays: (json['durationDays'] as num?)?.toInt() ?? 30,
+        createdAtIso: json['createdAtIso']?.toString() ?? DateTime.now().toIso8601String(),
+        expiresAtIso: json['expiresAtIso']?.toString() ?? DateTime.now().toIso8601String(),
+        redeemedByUsername: json['redeemedByUsername']?.toString(),
+        redeemedAtIso: json['redeemedAtIso']?.toString(),
+        updatedAtIso: json['updatedAtIso']?.toString(),
       );
 }
 
-class Esp32ScaleClient {
-  String ip;
-  int port;
-  bool enabled;
-  bool connected = false;
-  double liveWeightKg = 0.0;
-  bool stable = false;
-  String statusMessage = 'Idle';
-  Timer? _timer;
-  final VoidCallback onUpdate;
+class AppState extends ChangeNotifier {
+  static const String _storageKey = 'zirtech_pos_state_v2';
+  static const String _legacyStorageKey = 'zirtech_pos_state_v1';
+  static const String _salesJournalFile = 'sales.jsonl';
+  static const String _salesAckFile = 'sales_ack.json';
+  static const String _snapshotFile = 'pos_snapshot.json';
 
-  Esp32ScaleClient({
-    required this.ip,
-    required this.port,
-    required this.enabled,
-    required this.onUpdate,
-  });
+  final String superAdminPasscode;
 
-  void start() {
-    _timer?.cancel();
-    _timer = Timer.periodic(const Duration(milliseconds: 900), (_) {
-      if (!enabled) {
-        if (connected) {
-          connected = false;
-          statusMessage = 'Disabled';
-          onUpdate();
-        }
-        return;
-      }
-      _poll();
-    });
+  AppState({
+    this.superAdminPasscode = const String.fromEnvironment(
+      'ZIRTECH_SUPER_ADMIN_PASSCODE',
+      defaultValue: 'zirtech2026',
+    ),
+  }) {
+    _init();
   }
 
-  Future<void> _poll() async {
-    try {
-      final client = HttpClient()
-        ..connectionTimeout = const Duration(milliseconds: 500);
-      final req = await client.getUrl(Uri.parse('http://$ip:$port/weight'));
-      final res = await req.close().timeout(const Duration(milliseconds: 600));
-      final body = await res.transform(utf8.decoder).join();
-      client.close();
-      final decoded = jsonDecode(body);
-      if (decoded is Map) {
-        liveWeightKg = (decoded['weight_kg'] as num?)?.toDouble() ??
-            ((decoded['weight_g'] as num?)?.toDouble() ?? 0) / 1000.0;
-        stable = decoded['stable'] == true;
-        connected = true;
-        statusMessage = stable ? 'Connected · Stable' : 'Connected · Reading';
-        onUpdate();
-      }
-    } catch (_) {
-      if (connected || statusMessage != 'Offline (Manual weight ready)') {
-        connected = false;
-        statusMessage = 'Offline (Manual weight ready)';
-        onUpdate();
-      }
-    }
-  }
+  String currentStoreId = 'default';
+  List<StoreLocation> stores = [
+    StoreLocation(
+      id: 'default',
+      name: 'Zirtech Main Branch',
+      address: 'Quezon City, Metro Manila',
+      phone: '+63 900 000 0000',
+      tin: '000-000-000-000',
+    ),
+  ];
 
-  Future<bool> sendCommand(String path) async {
-    try {
-      final client = HttpClient()
-        ..connectionTimeout = const Duration(milliseconds: 700);
-      final req = await client.getUrl(Uri.parse('http://$ip:$port/$path'));
-      await req.close().timeout(const Duration(milliseconds: 800));
-      client.close();
-      return true;
-    } catch (_) {
-      return false;
-    }
-  }
+  bool isSuperAdminAuthenticated = false;
+  String? activeStoreOwnerUsername;
+  List<StoreOwnerAccount> storeOwners = [];
+  List<GeneratedLicense> generatedLicenses = [];
+  List<StoragePaymentRequest> storagePaymentRequests = [];
+  StorageSettings storageSettings = StorageSettings();
 
-  void dispose() {
-    _timer?.cancel();
-  }
-}
+  UserAccount? currentUser;
+  List<UserAccount> users = [
+    UserAccount(id: 'u1', name: 'Admin', pin: '1234', role: StaffRole.admin, storeId: 'default'),
+    UserAccount(id: 'u2', name: 'Manager', pin: '2222', role: StaffRole.manager, storeId: 'default'),
+    UserAccount(id: 'u3', name: 'Cashier', pin: '1111', role: StaffRole.cashier, storeId: 'default'),
+  ];
 
-class AppState extends ChangeNotifier with WidgetsBindingObserver {
-  String currencySymbol = '₱';
-  bool darkMode = false;
-  bool compactGrid = false;
-  bool soundEffects = true;
-  bool taxEnabled = true;
-  bool taxInclusive = true;
-  double taxRate = 0.12;
-  bool serviceChargeEnabled = false;
-  double serviceChargeRate = 0.10;
-  double pointsPerCurrency = 0.05;
-  double pointRedemptionValue = 1.0;
-  String activeOrderType = 'Dine-In';
-  String tableOrBuzzer = 'T-01';
-  int nextReceiptNumber = 1042;
-  int autoLockMinutes = 5;
-  bool posLocked = false;
-  DateTime lastInteraction = DateTime.now();
-  Timer? posLockTimer;
+  String? activeLicenseKey;
+  DateTime? licenseExpiresAt;
 
-  bool firebaseOnline = false;
-  String firebaseStatus = 'Initializing Firebase...';
-  DateTime? lastFirebaseSyncAt;
-  int pendingOutboxCount = 0;
-  Timer? _outboxRetryTimer;
-
-  String activeStoreId = 'store-1';
-  late final List<StoreLocation> stores;
-  final List<StoreOwnerAccount> storeOwnerAccounts = [];
-  StoreOwnerAccount? activeStoreOwner;
-  late UserAccount currentUser;
-  late final List<UserAccount> users;
-
-  late final List<Product> products;
-  late final List<Customer> customers;
-  late final List<DiscountRule> discounts;
-  late final List<Supplier> suppliers;
-  late final List<PrinterDevice> printers;
-  final List<CartItem> cart = [];
-  final List<ParkedCart> parkedCarts = [];
-  final List<SaleRecord> sales = [];
-  final List<KitchenTicket> kitchenTickets = [];
-  final List<ShiftSession> shifts = [];
-  final List<StockAdjustment> adjustments = [];
-  final List<PurchaseOrder> purchaseOrders = [];
-  final List<AuditLogEntry> auditLogs = [];
-  final IntegrationSettings integrations = IntegrationSettings();
-  final StorageSettings storageSettings = StorageSettings();
-  final List<StoragePaymentRequest> paymentRequests = [];
-  final List<GeneratedLicense> generatedLicenses = [];
-  final List> _pendingOutbox = [];
-  final Map<String, Future<void>> _localJournalWrites = {};
-  final Set<String> _cloudAcknowledgedSaleKeys = <String>{};
-  bool _localSalesLoading = false;
-  bool _localSalesLoaded = false;
-
-  Customer? selectedCustomer;
-  DiscountRule? selectedDiscount;
-  int pointsToRedeem = 0;
-  String selectedCategory = 'All';
+  double taxRate = 0.0;
+  bool taxInclusive = false;
+  double manualDiscount = 0.0;
+  String? appliedDiscountCode;
   String searchQuery = '';
-  bool showFavoritesOnly = false;
-  final Set<String> favoriteProductIds = {};
+  String selectedCategory = 'All';
+
+  List<DiscountRule> discountRules = [
+    const DiscountRule(
+      id: 'd1',
+      code: 'VIP10',
+      label: '10% VIP Discount',
+      isPercentage: true,
+      value: 10,
+      active: true,
+    ),
+    const DiscountRule(
+      id: 'd2',
+      code: 'SAVE50',
+      label: '₱50 Off Order',
+      isPercentage: false,
+      value: 50,
+      active: true,
+    ),
+  ];
+
+  List<Product> products = [
+    Product(
+      id: 'p1',
+      name: 'Espresso Shot',
+      category: 'Beverages',
+      price: 95.0,
+      cost: 28.0,
+      stock: 100.0,
+      unit: 'cup',
+      sku: 'BEV-ESP',
+      barcode: '8901000000011',
+      icon: Icons.local_cafe_rounded,
+      storeId: 'default',
+    ),
+    Product(
+      id: 'p2',
+      name: 'Club Sandwich',
+      category: 'Meals',
+      price: 185.0,
+      cost: 75.0,
+      stock: 40.0,
+      unit: 'serving',
+      sku: 'ML-CLB',
+      barcode: '8901000000028',
+      icon: Icons.restaurant_rounded,
+      storeId: 'default',
+    ),
+  ];
+
+  List<CartItem> cart = [];
+  List<Customer> customers = [
+    Customer(id: 'c1', name: 'Walk-in Guest', phone: '', points: 0, totalSpent: 0, storeId: 'default'),
+  ];
+  Customer? selectedCustomer;
+
+  List<SaleRecord> sales = [];
+  List<ParkedCart> parkedCarts = [];
+  List<KitchenTicket> kitchenTickets = [];
+  List<ShiftSession> shifts = [];
+  List<StockAdjustment> stockAdjustments = [];
+  List<PurchaseOrder> purchaseOrders = [];
+
+  List<PrinterDevice> printers = [
+    const PrinterDevice(
+      id: 'pr1',
+      name: 'Main Thermal Printer',
+      connectionType: 'bluetooth',
+      address: '00:11:22:33:44:55',
+      paperWidthMm: 80,
+      role: 'both',
+      enabled: true,
+    ),
+  ];
+
+  IntegrationSettings integrations = const IntegrationSettings();
+
+  String scaleIp = '';
+  int scalePort = 80;
+  Esp32ScaleReading scaleReading = Esp32ScaleReading(
+    weightKg: 0.0,
+    stable: false,
+    connected: false,
+    updatedAtIso: DateTime.now().toIso8601String(),
+  );
+
+  bool isSyncingCloud = false;
+  String? lastCloudSyncIso;
+  String? lastCloudSyncError;
+
+  final List> _pendingOutbox = [];
+  final Map<String, Map<String, dynamic>> _pendingOutboxIndex = {};
+  final List<StreamSubscription<QuerySnapshot>>> _purchasingSubs = [];
+  final Set<String> _acknowledgedSaleIds = {};
 
   Esp32ScaleClient? _scaleClient;
-  final BluetoothScaleService bluetoothScale = BluetoothScaleService();
-  final CustomerDisplayService customerDisplay = CustomerDisplayService();
-  final NativeCustomerDisplayService nativeCustomerDisplay =
-      NativeCustomerDisplayService();
+  Timer? _outboxTimer;
+  Timer? _replayTimer;
+  Timer? _snapshotDebounceTimer;
+  DateTime? _nextOutboxRetryAt;
+  int _outboxBackoffSeconds = 10;
+  bool _isFlushingOutbox = false;
+  bool _isDisposed = false;
+  bool _isHydrating = false;
 
-  bool _kioskMode = false;
-  bool get kioskMode => _kioskMode;
-  set kioskMode(bool v) {
-    if (_kioskMode == v) return;
-    _kioskMode = v;
-    notifyListeners();
+  void notifyUiOnly() {
+    if (_isDisposed) return;
+    super.notifyListeners();
   }
 
-  static const String _localSnapshotPrefsKey = 'zirtech_pos_local_snapshot_v1';
-  static const String _localSnapshotFileName = 'zirtech_pos_local_snapshot_v1.json';
-  bool _restoringSnapshot = false;
-  bool _snapshotLoaded = false;
-  bool _saveInFlight = false;
-  bool _saveAgain = false;
-  Timer? _firestoreSyncDebounce;
-  Timer? _cartSnapshotRestoreTimer;
-  final Set<String> _recentLocalSaleIds = {};
-
-  StreamSubscription<QuerySnapshot>>?
-      _productSyncSubscription;
-  StreamSubscription<QuerySnapshot>>?
-      _purchaseOrderSyncSubscription;
-  StreamSubscription<QuerySnapshot>>?
-      _adjustmentSyncSubscription;
-  StreamSubscription<QuerySnapshot>>?
-      _saleSyncSubscription;
-  StreamSubscription<QuerySnapshot>>?
-      _kioskOrderSyncSubscription;
-  StreamSubscription<QuerySnapshot>>?
-      _licenseSyncSubscription;
-  StreamSubscription<QuerySnapshot>>?
-      _paymentRequestSyncSubscription;
-  StreamSubscription<QuerySnapshot>>?
-      _storeSyncSubscription;
-  StreamSubscription<QuerySnapshot>>?
-      _storeOwnerSyncSubscription;
-  StreamSubscription<QuerySnapshot>>?
-      _staffSyncSubscription;
-  StreamSubscription<QuerySnapshot>>?
-      _customerSyncSubscription;
-  StreamSubscription<QuerySnapshot>>?
-      _shiftSyncSubscription;
-  String? _syncedStoreId;
-
-  AppState() {
-    stores = [
-      StoreLocation(
-        id: 'store-1',
-        name: 'Zirtech Flagship Branch',
-        address: 'Ortigas Center, Pasig City, Metro Manila',
-        tin: '418-902-771-000',
-        phone: '+63 917 880 1201',
-        storageQuotaMb: 2048.0,
-        storageUsedMb: 42.5,
-      ),
-      StoreLocation(
-        id: 'store-2',
-        name: 'Zirtech BGC Kiosk',
-        address: 'High Street South, Taguig City',
-        tin: '418-902-771-001',
-        phone: '+63 917 880 1202',
-        storageQuotaMb: 50.0,
-        storageUsedMb: 0.0,
-      ),
-    ];
-
-    users = [
-      UserAccount(
-        id: 'u-1',
-        name: 'Mervin (Owner)',
-        pin: '1234',
-        role: StaffRole.owner,
-        permissions: const ['all'],
-      ),
-      UserAccount(
-        id: 'u-admin',
-        name: 'Super Admin',
-        pin: '9999',
-        role: StaffRole.admin,
-        permissions: const ['all'],
-      ),
-      UserAccount(
-        id: 'u-2',
-        name: 'Bea (Manager)',
-        pin: '2222',
-        role: StaffRole.manager,
-        permissions: const [
-          'pos.sell',
-          'pos.discount',
-          'pos.refund',
-          'pos.drawer',
-          'inventory.edit',
-          'reports.view',
-          'shift.manage',
-        ],
-      ),
-      UserAccount(
-        id: 'u-3',
-        name: 'Carlo (Cashier)',
-        pin: '1111',
-        role: StaffRole.cashier,
-        permissions: const ['pos.sell', 'shift.manage'],
-      ),
-    ];
-    currentUser = users.first;
-
-    products = [];
-    customers = [];
-    discounts = [];
-
-    suppliers = [
-      Supplier(
-        id: 'sup-1',
-        name: 'Benguet Highland Roasters',
-        contact: 'J. Mendoza',
-        phone: '+63 917 300 4411',
-        email: 'orders@benguetroast.ph',
-        terms: 'Net 15',
-      ),
-      Supplier(
-        id: 'sup-2',
-        name: 'Metro Dairy & Bakery Supply',
-        contact: 'K. Ramos',
-        phone: '+63 918 441 9900',
-        email: 'supply@metrodairy.ph',
-        terms: 'COD',
-      ),
-    ];
-
-    printers = [
-      PrinterDevice(
-        id: 'prn-1',
-        name: 'Sunmi / Built-in POS Thermal (58mm)',
-        interfaceType: 'Bluetooth',
-        address: 'BT:00:11:22:33:44:55',
-        role: 'Receipt + Drawer',
-        paperWidthMm: 58,
-      ),
-      PrinterDevice(
-        id: 'prn-2',
-        name: 'Kitchen Order Printer (80mm LAN)',
-        interfaceType: 'LAN / Wi-Fi',
-        address: '192.168.1.210:9100',
-        role: 'Kitchen',
-        paperWidthMm: 80,
-        openCashDrawer: false,
-      ),
-    ];
-
-    shifts.add(
-      ShiftSession(
-        id: 'SH-101',
-        storeId: activeStoreId,
-        openedBy: currentUser.name,
-        openedAt: DateTime.now().subtract(const Duration(hours: 3, minutes: 20)),
-        openingFloat: 3000.0,
-        movements: [
-          CashDrawerMovement(
-            timestamp: DateTime.now().subtract(const Duration(hours: 2)),
-            type: 'Pay Out',
-            amount: 250,
-            reason: 'Ice & delivery petty cash',
-            user: 'Mervin (Owner)',
-          ),
-        ],
-      ),
-    );
-
-    _scaleClient = Esp32ScaleClient(
-      ip: '192.168.4.1',
-      port: 80,
-      enabled: true,
-      onUpdate: notifyListeners,
-    )..start();
-
-    bluetoothScale.addListener(() {
-      if (bluetoothScale.connected) {
-        notifyListeners();
-      }
-    });
-
-    WidgetsBinding.instance.addObserver(this);
-    _startAutoLockMonitor();
-    _initLocalStorage();
-    _initFirebase();
-  }
-
-  @override
-  void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
-    posLockTimer?.cancel();
-    _outboxRetryTimer?.cancel();
-    _firestoreSyncDebounce?.cancel();
-    _cartSnapshotRestoreTimer?.cancel();
-    _productSyncSubscription?.cancel();
-    _purchaseOrderSyncSubscription?.cancel();
-    _adjustmentSyncSubscription?.cancel();
-    _saleSyncSubscription?.cancel();
-    _kioskOrderSyncSubscription?.cancel();
-    _licenseSyncSubscription?.cancel();
-    _paymentRequestSyncSubscription?.cancel();
-    _storeSyncSubscription?.cancel();
-    _storeOwnerSyncSubscription?.cancel();
-    _staffSyncSubscription?.cancel();
-    _customerSyncSubscription?.cancel();
-    _shiftSyncSubscription?.cancel();
-    _scaleClient?.dispose();
-    bluetoothScale.dispose();
-    customerDisplay.dispose();
-    nativeCustomerDisplay.dispose();
-    super.dispose();
-  }
-
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.inactive ||
-        state == AppLifecycleState.paused ||
-        state == AppLifecycleState.detached) {
+  void notifyPersistent() {
+    if (_isDisposed) return;
+    super.notifyListeners();
+    if (!_isHydrating) {
       unawaited(saveLocalSnapshot());
+      _scheduleCloudSnapshotSync();
     }
-  }
-
-  Future<void> _initLocalStorage() async {
-    await loadLocalSnapshot();
-    await _loadLocalSales();
-    unawaited(_syncStoreCollectionsFromCloud());
-    _syncPurchasingListeners();
-  }
-
-  String _userScopeKey() {
-    final ownerId = activeStoreOwner?.id.trim() ?? '';
-    if (ownerId.isNotEmpty) return 'owner_$ownerId';
-    if (currentUser.role == StaffRole.owner) {
-      return 'staff_${currentUser.id.trim()}';
-    }
-    final staffStoreId = currentUser.storeId?.trim() ?? '';
-    if (staffStoreId.isNotEmpty) {
-      final matchingStore =
-          stores.where((s) => s.id == staffStoreId).firstOrNull;
-      final storeOwnerId = matchingStore?.ownerAccountId?.trim() ?? '';
-      if (storeOwnerId.isNotEmpty) return 'owner_$storeOwnerId';
-      return 'store_$staffStoreId';
-    }
-    return 'admin_${currentUser.id.trim()}';
-  }
-
-  String _scopedSnapshotPrefsKey() =>
-      '${_localSnapshotPrefsKey}_${_userScopeKey()}';
-
-  String _scopedSnapshotFileName() =>
-      'zirtech_pos_local_snapshot_${_userScopeKey()}.json';
-
-  Future<File> _snapshotFile() async {
-    final dir = await getApplicationDocumentsDirectory();
-    return File('${dir.path}/${_scopedSnapshotFileName()}');
-  }
-
-  Future<File> _legacySnapshotFile() async {
-    final dir = await getApplicationDocumentsDirectory();
-    return File('${dir.path}/$_localSnapshotFileName');
-  }
-
-  Map<String, dynamic> _buildLocalSnapshot() => {
-        'version': 1,
-        'scopeKey': _userScopeKey(),
-        'savedAt': DateTime.now().toIso8601String(),
-        'settings': {
-          'currencySymbol': currencySymbol,
-          'darkMode': darkMode,
-          'compactGrid': compactGrid,
-          'soundEffects': soundEffects,
-          'taxEnabled': taxEnabled,
-          'taxInclusive': taxInclusive,
-          'taxRate': taxRate,
-          'serviceChargeEnabled': serviceChargeEnabled,
-          'serviceChargeRate': serviceChargeRate,
-          'pointsPerCurrency': pointsPerCurrency,
-          'pointRedemptionValue': pointRedemptionValue,
-          'activeOrderType': activeOrderType,
-          'tableOrBuzzer': tableOrBuzzer,
-          'nextReceiptNumber': nextReceiptNumber,
-          'autoLockMinutes': autoLockMinutes,
-          'activeStoreId': activeStoreId,
-          'selectedCategory': selectedCategory,
-          'showFavoritesOnly': showFavoritesOnly,
-          'favoriteProductIds': favoriteProductIds.toList(),
-        },
-        'stores': stores.map((s) => s.toJson()).toList(),
-        'storeOwnerAccounts': storeOwnerAccounts.map((a) => a.toJson()).toList(),
-        'activeStoreOwnerId': activeStoreOwner?.id,
-        'currentUserId': currentUser.id,
-        'users': users.map((u) => u.toJson()).toList(),
-        'products': products.map((p) => p.toJson()).toList(),
-        'customers': customers.map((c) => c.toJson()).toList(),
-        'discounts': discounts.map((d) => d.toJson()).toList(),
-        'suppliers': suppliers.map((s) => s.toJson()).toList(),
-        'printers': printers.map((p) => p.toJson()).toList(),
-        'cart': cart.map((c) => c.toJson()).toList(),
-        'parkedCarts': parkedCarts.map((p) => p.toJson()).toList(),
-        'sales': sales.map((s) => s.toJson()).toList(),
-        'kitchenTickets': kitchenTickets.map((k) => k.toJson()).toList(),
-        'shifts': shifts.map((s) => s.toJson()).toList(),
-        'adjustments': adjustments.map((a) => a.toJson()).toList(),
-        'purchaseOrders': purchaseOrders.map((p) => p.toJson()).toList(),
-        'auditLogs': auditLogs.take(250).map((a) => a.toJson()).toList(),
-        'integrations': integrations.toJson(),
-        'storageSettings': storageSettings.toJson(),
-        'paymentRequests': paymentRequests.map((r) => r.toJson()).toList(),
-        'generatedLicenses': generatedLicenses.map((l) => l.toJson()).toList(),
-        'selectedCustomerId': selectedCustomer?.id,
-        'selectedDiscountId': selectedDiscount?.id,
-        'pointsToRedeem': pointsToRedeem,
-        'scale': {
-          'ip': _scaleClient?.ip ?? '192.168.4.1',
-          'port': _scaleClient?.port ?? 80,
-          'enabled': _scaleClient?.enabled ?? true,
-        },
-        'pendingOutbox': List>.from(_pendingOutbox),
-      };
-
-  Future<void> saveLocalSnapshot() async {
-    if (_restoringSnapshot) return;
-    if (_saveInFlight) {
-      _saveAgain = true;
-      return;
-    }
-    _saveInFlight = true;
-    try {
-      final raw = jsonEncode(_buildLocalSnapshot());
-      try {
-        final prefs = await SharedPreferences.getInstance();
-        await prefs.setString(_scopedSnapshotPrefsKey(), raw);
-        await prefs.setString(_localSnapshotPrefsKey, raw);
-      } catch (_) {}
-      try {
-        final file = await _snapshotFile();
-        await file.writeAsString(raw, flush: true);
-        final legacyFile = await _legacySnapshotFile();
-        if (legacyFile.path != file.path) {
-          await legacyFile.writeAsString(raw, flush: true);
-        }
-      } catch (_) {}
-    } finally {
-      _saveInFlight = false;
-      if (_saveAgain) {
-        _saveAgain = false;
-        unawaited(saveLocalSnapshot());
-      }
-    }
-  }
-
-  Future<void> loadLocalSnapshot() async {
-    String? raw;
-    try {
-      final file = await _snapshotFile();
-      if (await file.exists()) {
-        raw = await file.readAsString();
-      } else {
-        final legacyFile = await _legacySnapshotFile();
-        if (await legacyFile.exists()) {
-          raw = await legacyFile.readAsString();
-        }
-      }
-    } catch (_) {}
-    if (raw == null || raw.trim().isEmpty) {
-      try {
-        final prefs = await SharedPreferences.getInstance();
-        raw = prefs.getString(_scopedSnapshotPrefsKey()) ??
-            prefs.getString(_localSnapshotPrefsKey);
-      } catch (_) {}
-    }
-    if (raw == null || raw.trim().isEmpty) {
-      _snapshotLoaded = true;
-      await saveLocalSnapshot();
-      return;
-    }
-
-    try {
-      final decoded = jsonDecode(raw);
-      if (decoded is! Map) {
-        _snapshotLoaded = true;
-        return;
-      }
-      final snap = Map<String, dynamic>.from(decoded);
-      _restoringSnapshot = true;
-
-      final s = snap['settings'] is Map
-          ? Map<String, dynamic>.from(snap['settings'] as Map)
-          : const <String, dynamic>{};
-      if (s['currencySymbol'] != null) {
-        currencySymbol = '${s['currencySymbol']}';
-      }
-      if (s['darkMode'] is bool) darkMode = s['darkMode'] as bool;
-      if (s['compactGrid'] is bool) compactGrid = s['compactGrid'] as bool;
-      if (s['soundEffects'] is bool) soundEffects = s['soundEffects'] as bool;
-      if (s['taxEnabled'] is bool) taxEnabled = s['taxEnabled'] as bool;
-      if (s['taxInclusive'] is bool) taxInclusive = s['taxInclusive'] as bool;
-      if (s['taxRate'] is num) taxRate = (s['taxRate'] as num).toDouble();
-      if (s['serviceChargeEnabled'] is bool) {
-        serviceChargeEnabled = s['serviceChargeEnabled'] as bool;
-      }
-      if (s['serviceChargeRate'] is num) {
-        serviceChargeRate = (s['serviceChargeRate'] as num).toDouble();
-      }
-      if (s['pointsPerCurrency'] is num) {
-        pointsPerCurrency = (s['pointsPerCurrency'] as num).toDouble();
-      }
-      if (s['pointRedemptionValue'] is num) {
-        pointRedemptionValue = (s['pointRedemptionValue'] as num).toDouble();
-      }
-      if (s['activeOrderType'] != null) {
-        activeOrderType = '${s['activeOrderType']}';
-      }
-      if (s['tableOrBuzzer'] != null) tableOrBuzzer = '${s['tableOrBuzzer']}';
-      if (s['nextReceiptNumber'] is num) {
-        nextReceiptNumber = (s['nextReceiptNumber'] as num).toInt();
-      }
-      if (s['autoLockMinutes'] is num) {
-        autoLockMinutes = (s['autoLockMinutes'] as num).toInt();
-      }
-      if (s['activeStoreId'] != null) activeStoreId = '${s['activeStoreId']}';
-      if (s['selectedCategory'] != null) {
-        selectedCategory = '${s['selectedCategory']}';
-      }
-      if (s['showFavoritesOnly'] is bool) {
-        showFavoritesOnly = s['showFavoritesOnly'] as bool;
-      }
-      if (s['favoriteProductIds'] is List) {
-        favoriteProductIds
-          ..clear()
-          ..addAll(
-            (s['favoriteProductIds'] as List).map((e) => '$e'),
-          );
-      }
-
-      if (snap['stores'] is List) {
-        final loaded = (snap['stores'] as List)
-            .whereType()
-            .map((e) => StoreLocation.fromJson(Map<String, dynamic>.from(e)))
-            .toList();
-        if (loaded.isNotEmpty) {
-          stores
-            ..clear()
-            ..addAll(loaded);
-        }
-      }
-      if (!stores.any((st) => st.id == activeStoreId) && stores.isNotEmpty) {
-        activeStoreId = stores.first.id;
-      }
-
-      if (snap['storeOwnerAccounts'] is List) {
-        final loaded = (snap['storeOwnerAccounts'] as List)
-            .whereType()
-            .map((e) =>
-                StoreOwnerAccount.fromJson(Map<String, dynamic>.from(e)))
-            .toList();
-        storeOwnerAccounts
-          ..clear()
-          ..addAll(loaded);
-      }
-      if (snap['activeStoreOwnerId'] != null) {
-        final ownerId = '${snap['activeStoreOwnerId']}';
-        activeStoreOwner =
-            storeOwnerAccounts.where((a) => a.id == ownerId).firstOrNull;
-      } else {
-        activeStoreOwner = null;
-      }
-
-      if (snap['users'] is List) {
-        final loaded = (snap['users'] as List)
-            .whereType()
-            .map((e) => UserAccount.fromJson(Map<String, dynamic>.from(e)))
-            .toList();
-        if (loaded.isNotEmpty) {
-          users
-            ..clear()
-            ..addAll(loaded);
-        }
-      }
-      final savedUserId = '${snap['currentUserId'] ?? ''}';
-      currentUser = users.firstWhere(
-        (u) => u.id == savedUserId,
-        orElse: () => users.first,
-      );
-
-      if (snap['products'] is List) {
-        final loaded = (snap['products'] as List)
-            .whereType()
-            .map((e) => Product.fromJson(Map<String, dynamic>.from(e)))
-            .toList();
-        products
-          ..clear()
-          ..addAll(loaded);
-      }
-
-      if (snap['customers'] is List) {
-        final loaded = (snap['customers'] as List)
-            .whereType()
-            .map((e) => Customer.fromJson(Map<String, dynamic>.from(e)))
-            .toList();
-        customers
-          ..clear()
-          ..addAll(loaded);
-      }
-
-      if (snap['discounts'] is List) {
-        final loaded = (snap['discounts'] as List)
-            .whereType()
-            .map((e) => DiscountRule.fromJson(Map<String, dynamic>.from(e)))
-            .toList();
-        discounts
-          ..clear()
-          ..addAll(loaded);
-      }
-
-      if (snap['suppliers'] is List) {
-        final loaded = (snap['suppliers'] as List)
-            .whereType()
-            .map((e) => Supplier.fromJson(Map<String, dynamic>.from(e)))
-            .toList();
-        if (loaded.isNotEmpty) {
-          suppliers
-            ..clear()
-            ..addAll(loaded);
-        }
-      }
-
-      if (snap['printers'] is List) {
-        final loaded = (snap['printers'] as List)
-            .whereType()
-            .map((e) => PrinterDevice.fromJson(Map<String, dynamic>.from(e)))
-            .toList();
-        if (loaded.isNotEmpty) {
-          printers
-            ..clear()
-            ..addAll(loaded);
-        }
-      }
-
-      if (snap['cart'] is List) {
-        cart
-          ..clear()
-          ..addAll(
-            (snap['cart'] as List)
-                .whereType()
-                .map((e) => CartItem.fromJson(Map<String, dynamic>.from(e))),
-          );
-      }
-      if (snap['parkedCarts'] is List) {
-        parkedCarts
-          ..clear()
-          ..addAll(
-            (snap['parkedCarts'] as List)
-                .whereType()
-                .map((e) => ParkedCart.fromJson(Map<String, dynamic>.from(e))),
-          );
-      }
-      if (snap['sales'] is List) {
-        sales
-          ..clear()
-          ..addAll(
-            (snap['sales'] as List)
-                .whereType()
-                .map((e) => SaleRecord.fromJson(Map<String, dynamic>.from(e))),
-          );
-      }
-      if (snap['kitchenTickets'] is List) {
-        kitchenTickets
-          ..clear()
-          ..addAll(
-            (snap['kitchenTickets'] as List)
-                .whereType()
-                .map(
-                  (e) => KitchenTicket.fromJson(Map<String, dynamic>.from(e)),
-                ),
-          );
-      }
-      if (snap['shifts'] is List) {
-        final loaded = (snap['shifts'] as List)
-            .whereType()
-            .map((e) => ShiftSession.fromJson(Map<String, dynamic>.from(e)))
-            .toList();
-        if (loaded.isNotEmpty) {
-          shifts
-            ..clear()
-            ..addAll(loaded);
-        }
-      }
-      if (snap['adjustments'] is List) {
-        adjustments
-          ..clear()
-          ..addAll(
-            (snap['adjustments'] as List)
-                .whereType()
-                .map(
-                  (e) => StockAdjustment.fromJson(Map<String, dynamic>.from(e)),
-                ),
-          );
-      }
-      if (snap['purchaseOrders'] is List) {
-        purchaseOrders
-          ..clear()
-          ..addAll(
-            (snap['purchaseOrders'] as List)
-                .whereType()
-                .map(
-                  (e) => PurchaseOrder.fromJson(Map<String, dynamic>.from(e)),
-                ),
-          );
-      }
-      if (snap['auditLogs'] is List) {
-        auditLogs
-          ..clear()
-          ..addAll(
-            (snap['auditLogs'] as List)
-                .whereType()
-                .map(
-                  (e) => AuditLogEntry.fromJson(Map<String, dynamic>.from(e)),
-                ),
-          );
-      }
-      if (snap['integrations'] is Map) {
-        final ig = IntegrationSettings.fromJson(
-          Map<String, dynamic>.from(snap['integrations'] as Map),
-        );
-        integrations
-          ..mayaEnabled = ig.mayaEnabled
-          ..mayaEnvironment = ig.mayaEnvironment
-          ..mayaPublicKey = ig.mayaPublicKey
-          ..mayaSecretKey = ig.mayaSecretKey
-          ..mayaWebhookSecret = ig.mayaWebhookSecret
-          ..ecpayEnabled = ig.ecpayEnabled
-          ..ecpayMerchantId = ig.ecpayMerchantId
-          ..ecpayTerminalId = ig.ecpayTerminalId
-          ..ecpaySecretKey = ig.ecpaySecretKey
-          ..ecpayCallbackUrl = ig.ecpayCallbackUrl
-          ..gcashEnabled = ig.gcashEnabled
-          ..gcashAppId = ig.gcashAppId
-          ..gcashMerchantId = ig.gcashMerchantId
-          ..gcashPublicKey = ig.gcashPublicKey
-          ..gcashPrivateKey = ig.gcashPrivateKey;
-      }
-      if (snap['storageSettings'] is Map) {
-        final st = StorageSettings.fromJson(
-          Map<String, dynamic>.from(snap['storageSettings'] as Map),
-        );
-        storageSettings
-          ..provider = st.provider
-          ..region = st.region
-          ..bucket = st.bucket
-          ..endpointUrl = st.endpointUrl
-          ..accessKeyId = st.accessKeyId
-          ..secretAccessKey = st.secretAccessKey
-          ..pricePerGbMonthly = st.pricePerGbMonthly
-          ..autoArchiveClosedShifts = st.autoArchiveClosedShifts
-          ..autoBackupReceipts = st.autoBackupReceipts
-          ..localTransactionCount = st.localTransactionCount
-          ..lastSyncAt = st.lastSyncAt
-          ..lastSyncStatus = st.lastSyncStatus;
-      }
-      if (snap['paymentRequests'] is List) {
-        paymentRequests
-          ..clear()
-          ..addAll(
-            (snap['paymentRequests'] as List)
-                .whereType()
-                .map(
-                  (e) => StoragePaymentRequest.fromJson(
-                    Map<String, dynamic>.from(e),
-                  ),
-                ),
-          );
-      }
-      if (snap['generatedLicenses'] is List) {
-        generatedLicenses
-          ..clear()
-          ..addAll(
-            (snap['generatedLicenses'] as List)
-                .whereType()
-                .map(
-                  (e) =>
-                      GeneratedLicense.fromJson(Map<String, dynamic>.from(e)),
-                ),
-          );
-      }
-      if (snap['selectedCustomerId'] != null) {
-        final cid = '${snap['selectedCustomerId']}';
-        selectedCustomer = customers.where((c) => c.id == cid).firstOrNull;
-      } else {
-        selectedCustomer = null;
-      }
-      if (snap['selectedDiscountId'] != null) {
-        final did = '${snap['selectedDiscountId']}';
-        selectedDiscount = discounts.where((d) => d.id == did).firstOrNull;
-      } else {
-        selectedDiscount = null;
-      }
-      if (snap['pointsToRedeem'] is num) {
-        pointsToRedeem = (snap['pointsToRedeem'] as num).toInt();
-      }
-      if (snap['scale'] is Map && _scaleClient != null) {
-        final sc = Map<String, dynamic>.from(snap['scale'] as Map);
-        _scaleClient!
-          ..ip = '${sc['ip'] ?? '192.168.4.1'}'
-          ..port = (sc['port'] as num?)?.toInt() ?? 80
-          ..enabled = sc['enabled'] != false;
-        _scaleClient!.start();
-      }
-      if (snap['pendingOutbox'] is List) {
-        _pendingOutbox
-          ..clear()
-          ..addAll(
-            (snap['pendingOutbox'] as List)
-                .whereType()
-                .map((e) => Map<String, dynamic>.from(e)),
-          );
-        pendingOutboxCount = _pendingOutbox.length;
-      }
-    } catch (_) {
-    } finally {
-      _restoringSnapshot = false;
-      _snapshotLoaded = true;
-      super.notifyListeners();
-    }
-  }
-
-  Future<void> _initFirebase() async {
-    if (_firebaseBootError != null) {
-      firebaseOnline = false;
-      firebaseStatus = 'Offline mode (Firebase init failed)';
-      notifyListeners();
-      return;
-    }
-    try {
-      FirebaseFirestore.instance.settings = const Settings(
-        persistenceEnabled: true,
-        cacheSizeBytes: Settings.CACHE_SIZE_UNLIMITED,
-      );
-      firebaseOnline = true;
-      firebaseStatus = 'Firebase Firestore · Connected';
-      _outboxRetryTimer?.cancel();
-      _outboxRetryTimer = Timer.periodic(
-        const Duration(seconds: 20),
-        (_) {
-          flushOutbox();
-          _replayUnacknowledgedLocalSales();
-        },
-      );
-      notifyListeners();
-      await flushOutbox();
-      _replayUnacknowledgedLocalSales();
-      unawaited(_syncStoreCollectionsFromCloud());
-      _syncPurchasingListeners();
-    } catch (e) {
-      firebaseOnline = false;
-      firebaseStatus = 'Firestore unavailable: $e';
-      notifyListeners();
-    }
-  }
-
-  Future<void> flushOutbox() async {
-    if (_pendingOutbox.isEmpty) return;
-    try {
-      final db = FirebaseFirestore.instance;
-      final remaining = >[];
-      for (final item in _pendingOutbox) {
-        try {
-          await db
-              .collection('${item['collection']}')
-              .doc('${item['docId']}')
-              .set(
-                Map<String, dynamic>.from(item['payload'] as Map),
-                SetOptions(merge: true),
-              );
-          if ('${item['collection']}' == 'sales') {
-            final payload = Map<String, dynamic>.from(item['payload'] as Map);
-            final saleId = '${payload['id'] ?? item['docId']}';
-            final storeId = '${payload['storeId'] ?? activeStoreId}';
-            await _markSaleCloudAcknowledged(storeId, saleId);
-          }
-        } catch (_) {
-          remaining.add(item);
-        }
-      }
-      _pendingOutbox
-        ..clear()
-        ..addAll(remaining);
-      pendingOutboxCount = _pendingOutbox.length;
-      if (_pendingOutbox.isEmpty) {
-        firebaseOnline = true;
-        firebaseStatus = 'Firebase Firestore · Synced';
-        lastFirebaseSyncAt = DateTime.now();
-        storageSettings.lastSyncAt = lastFirebaseSyncAt;
-        storageSettings.lastSyncStatus =
-            'Connected · Firestore synced (${DateTime.now().hour.toString().padLeft(2, '0')}:${DateTime.now().minute.toString().padLeft(2, '0')})';
-      }
-      notifyListeners();
-    } catch (e) {
-      firebaseOnline = false;
-      firebaseStatus = 'Offline queued ($pendingOutboxCount)';
-      notifyListeners();
-    }
-  }
-
-  void _enqueueFirestoreWrite({
-    required String collection,
-    required String docId,
-    required Map<String, dynamic> payload,
-  }) {
-    final enriched = {
-      ...payload,
-      'updatedAtIso': DateTime.now().toIso8601String(),
-      'updatedBy': currentUser.name,
-    };
-    _pendingOutbox.removeWhere(
-      (e) => e['collection'] == collection && e['docId'] == docId,
-    );
-    _pendingOutbox.add({
-      'collection': collection,
-      'docId': docId,
-      'payload': enriched,
-    });
-    pendingOutboxCount = _pendingOutbox.length;
-    unawaited(flushOutbox());
-  }
-
-  void _syncPurchasing(
-    String subcollection,
-    String docId,
-    Map<String, dynamic> data,
-    String action, {
-    String? storeIdOverride,
-  }) {
-    final storeId = storeIdOverride ?? activeStoreId;
-    final storeCollection = 'stores/$storeId/$subcollection';
-    final rootCollection = switch (subcollection) {
-      'sales' => 'sales',
-      'orders' => 'orders',
-      'purchase_orders' => 'purchase_orders',
-      'adjustments' => 'stock_adjustments',
-      'products' => 'products',
-      _ => subcollection,
-    };
-    final scopedDocId = '${storeId}_$docId';
-    final enriched = {
-      ...data,
-      'storeId': storeId,
-      'eventType': action,
-      'syncedFrom': 'ZIRTECH POS',
-    };
-    _enqueueFirestoreWrite(
-      collection: storeCollection,
-      docId: docId,
-      payload: enriched,
-    );
-    _enqueueFirestoreWrite(
-      collection: rootCollection,
-      docId: scopedDocId,
-      payload: enriched,
-    );
-    _enqueueFirestoreWrite(
-      collection: 'purchasing_events',
-      docId: '${DateTime.now().microsecondsSinceEpoch}_$docId',
-      payload: {
-        'action': action,
-        'entity': subcollection,
-        'entityId': docId,
-        'storeId': storeId,
-        'data': enriched,
-      },
-    );
-  }
-
-  void _syncGlobalRecord(
-    String collection,
-    String docId,
-    Map<String, dynamic> data,
-  ) {
-    _enqueueFirestoreWrite(
-      collection: collection,
-      docId: docId,
-      payload: {
-        ...data,
-        'syncedFrom': 'ZIRTECH POS',
-      },
-    );
-  }
-
-  String _productStoreDocId(Product p) => '${p.storeId}_${p.id}';
-
-  void _syncProductRecordToStores(
-    Product product,
-    String action, {
-    Set<String>? extraStoreIds,
-  }) {
-    final targetStoreIds = <String>{
-      product.storeId,
-      ...?extraStoreIds,
-    };
-    final ownerId = activeStoreOwner?.id;
-    if (ownerId != null && ownerId.isNotEmpty) {
-      for (final st in stores) {
-        if (st.ownerAccountId == ownerId) {
-          targetStoreIds.add(st.id);
-        }
-      }
-    }
-    for (final sid in targetStoreIds) {
-      if (sid.isEmpty) continue;
-      final copy = product.copyWith(storeId: sid);
-      _syncPurchasing(
-        'products',
-        copy.id,
-        copy.toJson(),
-        action,
-        storeIdOverride: sid,
-      );
-    }
-  }
-
-  Future<void> _deleteProductRecordFromStores(
-    Product product, {
-    Set<String>? extraStoreIds,
-  }) async {
-    final targetStoreIds = <String>{
-      product.storeId,
-      ...?extraStoreIds,
-    };
-    final ownerId = activeStoreOwner?.id;
-    if (ownerId != null && ownerId.isNotEmpty) {
-      for (final st in stores) {
-        if (st.ownerAccountId == ownerId) {
-          targetStoreIds.add(st.id);
-        }
-      }
-    }
-    for (final sid in targetStoreIds) {
-      if (sid.isEmpty) continue;
-      final scopedDocId = '${sid}_${product.id}';
-      _pendingOutbox.removeWhere(
-        (e) =>
-            (e['collection'] == 'stores/$sid/products' &&
-                e['docId'] == product.id) ||
-            (e['collection'] == 'products' && e['docId'] == scopedDocId),
-      );
-      try {
-        final db = FirebaseFirestore.instance;
-        await db
-            .collection('stores')
-            .doc(sid)
-            .collection('products')
-            .doc(product.id)
-            .delete();
-        await db.collection('products').doc(scopedDocId).delete();
-      } catch (_) {}
-    }
-    pendingOutboxCount = _pendingOutbox.length;
-  }
-
-  void _scheduleCartSnapshotRestore() {
-    _cartSnapshotRestoreTimer?.cancel();
-    _cartSnapshotRestoreTimer = Timer(const Duration(seconds: 2), () {
-      _restoreMissingCartProductsFromSnapshot();
-    });
-  }
-
-  Future<void> _restoreMissingCartProductsFromSnapshot() async {
-    if (cart.isEmpty && parkedCarts.isEmpty) return;
-    final missingById = <String, Product>{};
-    for (final item in cart) {
-      if (!products.any((p) => p.id == item.product.id)) {
-        missingById[item.product.id] = item.product;
-      }
-    }
-    for (final parked in parkedCarts) {
-      for (final item in parked.items) {
-        if (!products.any((p) => p.id == item.product.id)) {
-          missingById[item.product.id] = item.product;
-        }
-      }
-    }
-    if (missingById.isEmpty) return;
-    for (final p in missingById.values) {
-      products.add(p);
-      _syncProductRecordToStores(p, 'PRODUCT_RESTORED_FROM_CART');
-    }
-    notifyListeners();
-  }
-
-  Future<void> _syncStoreCollectionsFromCloud() async {
-    if (_firebaseBootError != null) return;
-    try {
-      final db = FirebaseFirestore.instance;
-      final storeSnap = await db.collection('stores').get();
-      var changed = false;
-      for (final doc in storeSnap.docs) {
-        final data = doc.data();
-        if (data.isEmpty) continue;
-        final remote = StoreLocation.fromJson({...data, 'id': doc.id});
-        final idx = stores.indexWhere((s) => s.id == remote.id);
-        if (idx >= 0) {
-          stores[idx] = remote;
-        } else {
-          stores.add(remote);
-        }
-        changed = true;
-      }
-      final ownerSnap = await db.collection('store_owners').get();
-      for (final doc in ownerSnap.docs) {
-        final data = doc.data();
-        if (data.isEmpty) continue;
-        final remote = StoreOwnerAccount.fromJson({...data, 'id': doc.id});
-        final idx = storeOwnerAccounts.indexWhere((a) => a.id == remote.id);
-        if (idx >= 0) {
-          storeOwnerAccounts[idx] = remote;
-        } else {
-          storeOwnerAccounts.add(remote);
-        }
-        changed = true;
-      }
-      final staffSnap = await db.collection('staff_users').get();
-      for (final doc in staffSnap.docs) {
-        final data = doc.data();
-        if (data.isEmpty) continue;
-        final remote = UserAccount.fromJson({...data, 'id': doc.id});
-        final idx = users.indexWhere((u) => u.id == remote.id);
-        if (idx >= 0) {
-          users[idx] = remote;
-        } else {
-          users.add(remote);
-        }
-        changed = true;
-      }
-      final customerSnap = await db.collection('customers').get();
-      for (final doc in customerSnap.docs) {
-        final data = doc.data();
-        if (data.isEmpty) continue;
-        final remote = Customer.fromJson({...data, 'id': doc.id});
-        final idx = customers.indexWhere((c) => c.id == remote.id);
-        if (idx >= 0) {
-          customers[idx] = remote;
-        } else {
-          customers.add(remote);
-        }
-        changed = true;
-      }
-      final shiftSnap = await db.collection('shifts').get();
-      for (final doc in shiftSnap.docs) {
-        final data = doc.data();
-        if (data.isEmpty) continue;
-        final remote = ShiftSession.fromJson({...data, 'id': doc.id});
-        final idx = shifts.indexWhere((s) => s.id == remote.id);
-        if (idx >= 0) {
-          shifts[idx] = remote;
-        } else {
-          shifts.add(remote);
-        }
-        changed = true;
-      }
-      if (activeStoreOwner != null) {
-        final refreshed = storeOwnerAccounts
-            .where((a) => a.id == activeStoreOwner!.id)
-            .firstOrNull;
-        if (refreshed != null) {
-          activeStoreOwner = refreshed;
-        }
-      }
-      if (changed) {
-        notifyListeners();
-      }
-    } catch (_) {}
-  }
-
-  void _syncPurchasingListeners() {
-    if (_firebaseBootError != null) return;
-    if (_syncedStoreId == activeStoreId &&
-        _productSyncSubscription != null &&
-        _purchaseOrderSyncSubscription != null &&
-        _adjustmentSyncSubscription != null &&
-        _saleSyncSubscription != null &&
-        _kioskOrderSyncSubscription != null &&
-        _licenseSyncSubscription != null &&
-        _paymentRequestSyncSubscription != null &&
-        _storeSyncSubscription != null &&
-        _storeOwnerSyncSubscription != null &&
-        _staffSyncSubscription != null &&
-        _customerSyncSubscription != null &&
-        _shiftSyncSubscription != null) {
-      return;
-    }
-    _syncedStoreId = activeStoreId;
-    _productSyncSubscription?.cancel();
-    _purchaseOrderSyncSubscription?.cancel();
-    _adjustmentSyncSubscription?.cancel();
-    _saleSyncSubscription?.cancel();
-    _kioskOrderSyncSubscription?.cancel();
-    _licenseSyncSubscription?.cancel();
-    _paymentRequestSyncSubscription?.cancel();
-    _storeSyncSubscription?.cancel();
-    _storeOwnerSyncSubscription?.cancel();
-    _staffSyncSubscription?.cancel();
-    _customerSyncSubscription?.cancel();
-    _shiftSyncSubscription?.cancel();
-
-    try {
-      final db = FirebaseFirestore.instance;
-      final storeDoc = db.collection('stores').doc(activeStoreId);
-
-      _productSyncSubscription =
-          storeDoc.collection('products').snapshots().listen((snap) {
-        var changed = false;
-        for (final doc in snap.docs) {
-          final data = doc.data();
-          if (data.isEmpty) continue;
-          final remote = Product.fromJson({
-            ...data,
-            'id': doc.id,
-            'storeId': '${data['storeId'] ?? activeStoreId}',
-          });
-          final idx = products.indexWhere(
-            (p) => p.id == remote.id && p.storeId == remote.storeId,
-          );
-          if (idx >= 0) {
-            final local = products[idx];
-            final hasPending = _pendingOutbox.any(
-              (e) =>
-                  (e['collection'] == 'stores/${remote.storeId}/products' &&
-                      e['docId'] == remote.id) ||
-                  (e['collection'] == 'products' &&
-                      e['docId'] == '${remote.storeId}_${remote.id}'),
-            );
-            if (!hasPending &&
-                (local.stock != remote.stock ||
-                    local.price != remote.price ||
-                    local.cost != remote.cost ||
-                    local.name != remote.name ||
-                    local.category != remote.category ||
-                    local.active != remote.active ||
-                    local.lowStockThreshold != remote.lowStockThreshold ||
-                    local.imagePath != remote.imagePath)) {
-              products[idx] = remote;
-              changed = true;
-            }
-          } else {
-            products.add(remote);
-            changed = true;
-          }
-        }
-        if (changed) notifyListeners();
-      }, onError: (_) {});
-
-      _purchaseOrderSyncSubscription =
-          storeDoc.collection('purchase_orders').snapshots().listen((snap) {
-        var changed = false;
-        for (final doc in snap.docs) {
-          final data = doc.data();
-          if (data.isEmpty) continue;
-          final remote = PurchaseOrder.fromJson({...data, 'id': doc.id});
-          final idx = purchaseOrders.indexWhere((po) => po.id == remote.id);
-          if (idx >= 0) {
-            if (purchaseOrders[idx].status != remote.status ||
-                purchaseOrders[idx].lines.length != remote.lines.length) {
-              purchaseOrders[idx] = remote;
-              changed = true;
-            }
-          } else {
-            purchaseOrders.insert(0, remote);
-            changed = true;
-          }
-        }
-        if (changed) notifyListeners();
-      }, onError: (_) {});
-
-      _adjustmentSyncSubscription =
-          storeDoc.collection('adjustments').snapshots().listen((snap) {
-        var changed = false;
-        for (final doc in snap.docs) {
-          final data = doc.data();
-          if (data.isEmpty) continue;
-          final remote = StockAdjustment.fromJson(data);
-          final exists = adjustments.any(
-            (a) =>
-                a.productId == remote.productId &&
-                a.timestamp.toIso8601String() ==
-                    remote.timestamp.toIso8601String() &&
-                a.delta == remote.delta,
-          );
-          if (!exists) {
-            adjustments.insert(0, remote);
-            changed = true;
-          }
-        }
-        if (changed) notifyListeners();
-      }, onError: (_) {});
-
-      _saleSyncSubscription =
-          storeDoc.collection('sales').snapshots().listen((snap) {
-        var changed = false;
-        for (final doc in snap.docs) {
-          final data = doc.data();
-          if (data.isEmpty) continue;
-          final remote = SaleRecord.fromJson({
-            ...data,
-            'id': doc.id,
-            'storeId': '${data['storeId'] ?? activeStoreId}',
-          });
-          unawaited(_markSaleCloudAcknowledged(remote.storeId, remote.id));
-          final idx = sales.indexWhere(
-            (s) => s.id == remote.id && s.storeId == remote.storeId,
-          );
-          if (idx >= 0) {
-            final local = sales[idx];
-            if (local.refunded != remote.refunded ||
-                local.total != remote.total ||
-                local.items.length != remote.items.length) {
-              sales[idx] = remote;
-              changed = true;
-            }
-          } else {
-            sales.insert(0, remote);
-            changed = true;
-          }
-        }
-        if (changed) notifyListeners();
-      }, onError: (_) {});
-
-      _kioskOrderSyncSubscription =
-          storeDoc.collection('kiosk_orders').snapshots().listen((snap) {
-        var changed = false;
-        for (final doc in snap.docs) {
-          final data = doc.data();
-          if (data.isEmpty) continue;
-          final status = '${data['status'] ?? 'Queued'}';
-          if (status != 'Queued') {
-            final removedCount = parkedCarts.length;
-            parkedCarts.removeWhere((p) => p.id == doc.id);
-            if (parkedCarts.length != removedCount) {
-              changed = true;
-            }
-            continue;
-          }
-          final remote = ParkedCart.fromJson({
-            ...data,
-            'id': doc.id,
-            'source': '${data['source'] ?? 'Kiosk'}',
-          });
-          final idx = parkedCarts.indexWhere((p) => p.id == remote.id);
-          if (idx >= 0) {
-            if (parkedCarts[idx].items.length != remote.items.length ||
-                parkedCarts[idx].label != remote.label) {
-              parkedCarts[idx] = remote;
-              changed = true;
-            }
-          } else {
-            parkedCarts.insert(0, remote);
-            changed = true;
-          }
-        }
-        if (changed) notifyListeners();
-      }, onError: (_) {});
-
-      _licenseSyncSubscription =
-          db.collection('licenses').snapshots().listen((snap) {
-        var changed = false;
-        for (final doc in snap.docs) {
-          final data = doc.data();
-          if (data.isEmpty) continue;
-          final remote = GeneratedLicense.fromJson({
-            ...data,
-            'key': '${data['key'] ?? doc.id}',
-          });
-          final idx = generatedLicenses.indexWhere((l) => l.key == remote.key);
-          if (idx >= 0) {
-            if (generatedLicenses[idx].assignedStoreId !=
-                    remote.assignedStoreId ||
-                generatedLicenses[idx].redeemedAt != remote.redeemedAt ||
-                generatedLicenses[idx].expiresAt != remote.expiresAt) {
-              generatedLicenses[idx] = remote;
-              changed = true;
-            }
-          } else {
-            generatedLicenses.insert(0, remote);
-            changed = true;
-          }
-        }
-        if (changed) notifyListeners();
-      }, onError: (_) {});
-
-      _paymentRequestSyncSubscription =
-          db.collection('payment_requests').snapshots().listen((snap) {
-        var changed = false;
-        for (final doc in snap.docs) {
-          final data = doc.data();
-          if (data.isEmpty) continue;
-          final remote = StoragePaymentRequest.fromJson({
-            ...data,
-            'id': '${data['id'] ?? doc.id}',
-          });
-          final idx = paymentRequests.indexWhere((r) => r.id == remote.id);
-          if (idx >= 0) {
-            if (paymentRequests[idx].status != remote.status ||
-                paymentRequests[idx].adminNote != remote.adminNote ||
-                paymentRequests[idx].reviewedAt != remote.reviewedAt) {
-              paymentRequests[idx] = remote;
-              changed = true;
-            }
-          } else {
-            paymentRequests.insert(0, remote);
-            changed = true;
-          }
-        }
-        if (changed) notifyListeners();
-      }, onError: (_) {});
-
-      _storeSyncSubscription =
-          db.collection('stores').snapshots().listen((snap) {
-        var changed = false;
-        for (final doc in snap.docs) {
-          final data = doc.data();
-          if (data.isEmpty) continue;
-          final remote = StoreLocation.fromJson({...data, 'id': doc.id});
-          final idx = stores.indexWhere((s) => s.id == remote.id);
-          if (idx >= 0) {
-            final local = stores[idx];
-            if (local.name != remote.name ||
-                local.address != remote.address ||
-                local.storageQuotaMb != remote.storageQuotaMb ||
-                local.storageUsedMb != remote.storageUsedMb ||
-                local.licenseKey != remote.licenseKey ||
-                local.licenseExpiresAt != remote.licenseExpiresAt ||
-                local.ownerAccountId != remote.ownerAccountId ||
-                local.active != remote.active) {
-              stores[idx] = remote;
-              changed = true;
-            }
-          } else {
-            stores.add(remote);
-            changed = true;
-          }
-        }
-        if (changed) notifyListeners();
-      }, onError: (_) {});
-
-      _storeOwnerSyncSubscription =
-          db.collection('store_owners').snapshots().listen((snap) {
-        var changed = false;
-        for (final doc in snap.docs) {
-          final data = doc.data();
-          if (data.isEmpty) continue;
-          final remote = StoreOwnerAccount.fromJson({...data, 'id': doc.id});
-          final idx = storeOwnerAccounts.indexWhere((a) => a.id == remote.id);
-          if (idx >= 0) {
-            final local = storeOwnerAccounts[idx];
-            if (local.fullName != remote.fullName ||
-                local.email != remote.email ||
-                local.username != remote.username ||
-                local.password != remote.password ||
-                local.rfidCardNumber != remote.rfidCardNumber ||
-                local.accessRole != remote.accessRole ||
-                local.storageQuotaMb != remote.storageQuotaMb ||
-                local.storageUsedMb != remote.storageUsedMb ||
-                local.active != remote.active) {
-              storeOwnerAccounts[idx] = remote;
-              changed = true;
-            }
-          } else {
-            storeOwnerAccounts.add(remote);
-            changed = true;
-          }
-        }
-        if (activeStoreOwner != null) {
-          final refreshed = storeOwnerAccounts
-              .where((a) => a.id == activeStoreOwner!.id)
-              .firstOrNull;
-          if (refreshed != null && refreshed != activeStoreOwner) {
-            activeStoreOwner = refreshed;
-            changed = true;
-          }
-        }
-        if (changed) notifyListeners();
-      }, onError: (_) {});
-
-      _staffSyncSubscription =
-          db.collection('staff_users').snapshots().listen((snap) {
-        var changed = false;
-        for (final doc in snap.docs) {
-          final data = doc.data();
-          if (data.isEmpty) continue;
-          final remote = UserAccount.fromJson({...data, 'id': doc.id});
-          final idx = users.indexWhere((u) => u.id == remote.id);
-          if (idx >= 0) {
-            final local = users[idx];
-            if (local.name != remote.name ||
-                local.pin != remote.pin ||
-                local.role != remote.role ||
-                local.storeId != remote.storeId ||
-                local.active != remote.active ||
-                local.permissions.join(',') !=
-                    remote.permissions.join(',')) {
-              users[idx] = remote;
-              changed = true;
-            }
-          } else {
-            users.add(remote);
-            changed = true;
-          }
-        }
-        if (changed) notifyListeners();
-      }, onError: (_) {});
-
-      _customerSyncSubscription =
-          db.collection('customers').snapshots().listen((snap) {
-        var changed = false;
-        for (final doc in snap.docs) {
-          final data = doc.data();
-          if (data.isEmpty) continue;
-          final remote = Customer.fromJson({...data, 'id': doc.id});
-          final idx = customers.indexWhere((c) => c.id == remote.id);
-          if (idx >= 0) {
-            final local = customers[idx];
-            if (local.name != remote.name ||
-                local.phone != remote.phone ||
-                local.email != remote.email ||
-                local.tier != remote.tier ||
-                local.points != remote.points ||
-                local.totalSpent != remote.totalSpent ||
-                local.visits != remote.visits) {
-              customers[idx] = remote;
-              changed = true;
-            }
-          } else {
-            customers.add(remote);
-            changed = true;
-          }
-        }
-        if (changed) notifyListeners();
-      }, onError: (_) {});
-
-      _shiftSyncSubscription =
-          db.collection('shifts').snapshots().listen((snap) {
-        var changed = false;
-        for (final doc in snap.docs) {
-          final data = doc.data();
-          if (data.isEmpty) continue;
-          final remote = ShiftSession.fromJson({...data, 'id': doc.id});
-          final idx = shifts.indexWhere((s) => s.id == remote.id);
-          if (idx >= 0) {
-            final local = shifts[idx];
-            if (local.closedAt != remote.closedAt ||
-                local.countedCash != remote.countedCash ||
-                local.movements.length != remote.movements.length) {
-              shifts[idx] = remote;
-              changed = true;
-            }
-          } else {
-            shifts.add(remote);
-            changed = true;
-          }
-        }
-        if (changed) notifyListeners();
-      }, onError: (_) {});
-    } catch (_) {}
-  }
-
-  void _syncSnapshotToFirestore() {
-    if (_restoringSnapshot || !_snapshotLoaded) return;
-    _firestoreSyncDebounce?.cancel();
-    _firestoreSyncDebounce = Timer(const Duration(milliseconds: 800), () async {
-      if (_firebaseBootError != null) return;
-      try {
-        final db = FirebaseFirestore.instance;
-        await db.collection('pos_snapshots').doc(activeStoreId).set({
-          ..._buildLocalSnapshot(),
-          'storeId': activeStoreId,
-          'syncedAtIso': DateTime.now().toIso8601String(),
-          'syncedBy': currentUser.name,
-        }, SetOptions(merge: true));
-      } catch (_) {}
-    });
   }
 
   @override
   void notifyListeners() {
-    super.notifyListeners();
-    if (_restoringSnapshot || !_snapshotLoaded) return;
-    unawaited(saveLocalSnapshot());
-    _syncSnapshotToFirestore();
+    notifyPersistent();
   }
 
-  void _startAutoLockMonitor() {
-    posLockTimer?.cancel();
-    posLockTimer = Timer.periodic(const Duration(seconds: 15), (_) {
-      if (autoLockMinutes <= 0 || posLocked) return;
-      if (DateTime.now().difference(lastInteraction).inMinutes >=
-          autoLockMinutes) {
-        posLocked = true;
-        notifyListeners();
-      }
+  String _outboxKey(String collection, String docId) => '$collection::$docId';
+
+  bool _hasPendingWrite(String collection, String docId) {
+    return _pendingOutboxIndex.containsKey(_outboxKey(collection, docId));
+  }
+
+  void _scheduleCloudSnapshotSync() {
+    _snapshotDebounceTimer?.cancel();
+    _snapshotDebounceTimer = Timer(const Duration(seconds: 3), () {
+      if (_isDisposed) return;
+      unawaited(_syncSnapshotToFirestore());
     });
   }
 
-  void registerInteraction() {
-    lastInteraction = DateTime.now();
+  List<Product> get storeProducts =>
+      products.where((p) => p.storeId == currentStoreId || p.storeId == 'default').toList();
+
+  List<SaleRecord> get storeSales =>
+      sales.where((s) => s.storeId == currentStoreId || s.storeId == 'default').toList();
+
+  List<Customer> get storeCustomers =>
+      customers.where((c) => c.storeId == currentStoreId || c.storeId == 'default').toList();
+
+  List<ShiftSession> get storeShifts =>
+      shifts.where((sh) => sh.storeId == currentStoreId || sh.storeId == 'default').toList();
+
+  ShiftSession? get currentOpenShift {
+    for (final s in storeShifts) {
+      if (s.isOpen) return s;
+    }
+    return null;
   }
 
-  void lockPos() {
-    posLocked = true;
-    logAudit('POS_LOCKED', 'Terminal locked by ${currentUser.name}');
-    notifyListeners();
-  }
+  double get subtotal => cart.fold<double>(0.0, (sum, item) => sum + item.lineTotal);
 
-  bool unlockWithPin(String pin) {
-    final match = users.where((u) => u.active && u.pin == pin).firstOrNull;
-    if (match == null) return false;
-    currentUser = match;
-    if (match.storeId != null &&
-        match.storeId!.isNotEmpty &&
-        stores.any((s) => s.id == match.storeId && s.active)) {
-      activeStoreId = match.storeId!;
-    }
-    posLocked = false;
-    lastInteraction = DateTime.now();
-    logAudit('USER_LOGIN', '${match.name} (${match.role.name}) signed in');
-    notifyListeners();
-    _syncPurchasingListeners();
-    unawaited(_loadLocalSales());
-    return true;
-  }
-
-  bool switchUserByPin(String pin) => unlockWithPin(pin);
-
-  Future<StoreOwnerAccount?> loginStoreOwner({
-    required String login,
-    required String password,
-  }) async {
-    final normalized = login.trim().toLowerCase();
-    final pass = password.trim();
-    if (normalized.isEmpty || pass.isEmpty) return null;
-    await _syncStoreCollectionsFromCloud();
-    final match = storeOwnerAccounts
-        .where((a) =>
-            a.active &&
-            a.password == pass &&
-            (a.username.trim().toLowerCase() == normalized ||
-                a.email.trim().toLowerCase() == normalized))
-        .firstOrNull;
-    if (match == null) return null;
-    activeStoreOwner = match;
-    final ownerUser =
-        users.where((u) => u.role == StaffRole.owner && u.active).firstOrNull;
-    if (ownerUser != null) {
-      currentUser = ownerUser;
-    }
-    final ownedStores =
-        stores.where((s) => s.ownerAccountId == match.id && s.active).toList();
-    if (ownedStores.isNotEmpty) {
-      activeStoreId = ownedStores.first.id;
-    }
-    posLocked = false;
-    lastInteraction = DateTime.now();
-    logAudit(
-      'STORE_OWNER_LOGIN',
-      '${match.fullName} (${match.username}) signed in',
-    );
-    await loadLocalSnapshot();
-    await _loadLocalSales();
-    notifyListeners();
-    _syncPurchasingListeners();
-    return match;
-  }
-
-  Future<StoreOwnerAccount?> loginStoreOwnerByRfid({
-    required String rfidCardNumber,
-  }) async {
-    final normalized = rfidCardNumber.trim().toLowerCase();
-    if (normalized.isEmpty) return null;
-    await _syncStoreCollectionsFromCloud();
-    final match = storeOwnerAccounts
-        .where((a) =>
-            a.active &&
-            a.rfidCardNumber.trim().isNotEmpty &&
-            a.rfidCardNumber.trim().toLowerCase() == normalized)
-        .firstOrNull;
-    if (match == null) return null;
-    activeStoreOwner = match;
-    final ownerUser =
-        users.where((u) => u.role == StaffRole.owner && u.active).firstOrNull;
-    if (ownerUser != null) {
-      currentUser = ownerUser;
-    }
-    final ownedStores =
-        stores.where((s) => s.ownerAccountId == match.id && s.active).toList();
-    if (ownedStores.isNotEmpty) {
-      activeStoreId = ownedStores.first.id;
-    }
-    posLocked = false;
-    lastInteraction = DateTime.now();
-    logAudit(
-      'STORE_OWNER_RFID_LOGIN',
-      '${match.fullName} (${match.username}) signed in via RFID',
-    );
-    await loadLocalSnapshot();
-    await _loadLocalSales();
-    notifyListeners();
-    _syncPurchasingListeners();
-    return match;
-  }
-
-  bool loginSuperAdmin({
-    required String username,
-    required String password,
-  }) {
-    final u = username.trim().toLowerCase();
-    final p = password.trim();
-    if (u != 'admin' || p != 'zirtech2026') return false;
-    activeStoreOwner = null;
-    final adminUser =
-        users.where((x) => x.role == StaffRole.admin && x.active).firstOrNull;
-    if (adminUser != null) {
-      currentUser = adminUser;
-    }
-    posLocked = false;
-    lastInteraction = DateTime.now();
-    logAudit('SUPER_ADMIN_LOGIN', 'Super Admin signed in');
-    notifyListeners();
-    return true;
-  }
-
-  Future<void> logoutToRolePortal() async {
-    await saveLocalSnapshot();
-    activeStoreOwner = null;
-    final cashierUser = users.where((u) => u.role == StaffRole.cashier).firstOrNull;
-    if (cashierUser != null) {
-      currentUser = cashierUser;
-    }
-    notifyListeners();
-  }
-
-  Future<StoreOwnerAccount> registerStoreOwner({
-    required String fullName,
-    required String address,
-    required String email,
-    required String username,
-    required String password,
-    required String storeName,
-    required String storeAddress,
-    String tin = '000-000-000-000',
-    String phone = '+63 900 000 0000',
-    String rfidCardNumber = '',
-  }) async {
-    final owner = StoreOwnerAccount(
-      id: 'owner-${DateTime.now().millisecondsSinceEpoch}',
-      fullName: fullName.trim(),
-      address: address.trim(),
-      email: email.trim(),
-      username: username.trim(),
-      password: password.trim(),
-      rfidCardNumber: rfidCardNumber.trim(),
-      accessRole: 'Store Owner',
-      storageQuotaMb: 50.0,
-      storageUsedMb: 0.0,
-    );
-    storeOwnerAccounts.add(owner);
-    final store = StoreLocation(
-      id: 'store-${DateTime.now().millisecondsSinceEpoch + 1}',
-      name: storeName.trim(),
-      address: storeAddress.trim(),
-      tin: tin.trim().isEmpty ? '000-000-000-000' : tin.trim(),
-      phone: phone.trim().isEmpty ? '+63 900 000 0000' : phone.trim(),
-      storageQuotaMb: 50.0,
-      storageUsedMb: 0.0,
-      ownerAccountId: owner.id,
-    );
-    stores.add(store);
-    activeStoreOwner = owner;
-    activeStoreId = store.id;
-    final ownerUser =
-        users.where((u) => u.role == StaffRole.owner && u.active).firstOrNull;
-    if (ownerUser != null) {
-      currentUser = ownerUser;
-    }
-    _syncGlobalRecord('store_owners', owner.id, owner.toJson());
-    _syncGlobalRecord('stores', store.id, store.toJson());
-    logAudit(
-      'STORE_OWNER_REGISTERED',
-      'Registered ${owner.fullName} (${owner.username}) with store ${store.name} (50 MB free tier)',
-    );
-    notifyListeners();
-    _syncPurchasingListeners();
-    return owner;
-  }
-
-  void updateStoreOwnerAccount(StoreOwnerAccount updated) {
-    final idx = storeOwnerAccounts.indexWhere((a) => a.id == updated.id);
-    if (idx < 0) return;
-    storeOwnerAccounts[idx] = updated;
-    if (activeStoreOwner?.id == updated.id) {
-      activeStoreOwner = updated;
-    }
-    _syncGlobalRecord('store_owners', updated.id, updated.toJson());
-    logAudit(
-      'STORE_OWNER_UPDATED',
-      'Updated Store Owner ${updated.fullName} (${updated.username})',
-    );
-    notifyListeners();
-  }
-
-  void toggleStoreOwnerActive(String ownerId, bool active) {
-    final idx = storeOwnerAccounts.indexWhere((a) => a.id == ownerId);
-    if (idx < 0) return;
-    storeOwnerAccounts[idx].active = active;
-    if (activeStoreOwner?.id == ownerId && !active) {
-      activeStoreOwner = null;
-    }
-    _syncGlobalRecord(
-      'store_owners',
-      storeOwnerAccounts[idx].id,
-      storeOwnerAccounts[idx].toJson(),
-    );
-    logAudit(
-      'STORE_OWNER_STATUS',
-      '${storeOwnerAccounts[idx].fullName} set active=$active',
-    );
-    notifyListeners();
-  }
-
-  void deleteStoreOwnerAccount(String ownerId) {
-    final idx = storeOwnerAccounts.indexWhere((a) => a.id == ownerId);
-    if (idx < 0) return;
-    final removed = storeOwnerAccounts.removeAt(idx);
-    if (activeStoreOwner?.id == ownerId) {
-      activeStoreOwner = null;
-    }
-    for (final st in stores) {
-      if (st.ownerAccountId == ownerId) {
-        st.ownerAccountId = null;
-        _syncGlobalRecord('stores', st.id, st.toJson());
+  double get discountAmount {
+    double ruleDiscount = 0.0;
+    if (appliedDiscountCode != null) {
+      final codeUpper = appliedDiscountCode!.toUpperCase();
+      for (final d in discountRules) {
+        if (d.active && d.code.toUpperCase() == codeUpper) {
+          ruleDiscount = d.isPercentage ? subtotal * (d.value / 100.0) : d.value;
+          break;
+        }
       }
     }
-    _pendingOutbox.removeWhere(
-      (e) => e['collection'] == 'store_owners' && e['docId'] == ownerId,
-    );
-    pendingOutboxCount = _pendingOutbox.length;
-    if (_firebaseBootError == null) {
-      unawaited(
-        FirebaseFirestore.instance
-            .collection('store_owners')
-            .doc(ownerId)
-            .delete()
-            .catchError((_) {}),
-      );
-    }
-    logAudit(
-      'STORE_OWNER_DELETED',
-      'Deleted Store Owner ${removed.fullName} (${removed.username})',
-    );
-    notifyListeners();
+    final combined = ruleDiscount + manualDiscount;
+    return combined > subtotal ? subtotal : (combined < 0.0 ? 0.0 : combined);
   }
 
-  List<StoreLocation> get visibleStoresForActiveUser {
-    if (activeStoreOwner != null) {
-      final owned = stores
-          .where((s) => s.ownerAccountId == activeStoreOwner!.id)
+  double get taxableAmount => (subtotal - discountAmount).clamp(0.0, double.infinity);
+
+  double get taxAmount {
+    if (taxRate <= 0.0) return 0.0;
+    if (taxInclusive) {
+      return taxableAmount - (taxableAmount / (1.0 + taxRate));
+    }
+    return taxableAmount * taxRate;
+  }
+
+  double get grandTotal {
+    if (taxInclusive) return taxableAmount;
+    return taxableAmount + taxAmount;
+  }
+
+  Future<void> _init() async {
+    _isHydrating = true;
+    await loadLocalState();
+    _isHydrating = false;
+
+    _outboxTimer = Timer.periodic(const Duration(seconds: 12), (_) {
+      if (_isDisposed) return;
+      unawaited(flushOutbox());
+    });
+
+    _replayTimer = Timer.periodic(const Duration(seconds: 20), (_) {
+      if (_isDisposed) return;
+      unawaited(_replayUnacknowledgedLocalSales());
+    });
+
+    _syncPurchasingListeners();
+    if (scaleIp.trim().isNotEmpty) {
+      configureScaleConnection(ip: scaleIp, port: scalePort, notify: false);
+    }
+    notifyUiOnly();
+  }
+
+  Future<Directory?> _getAppDocDir() async {
+    try {
+      return await getApplicationDocumentsDirectory();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> loadLocalState() async {
+    final prefs = await SharedPreferences.getInstance();
+    final dir = await _getAppDocDir();
+    String? rawJson;
+
+    if (dir != null) {
+      final snapFile = File('${dir.path}/$_snapshotFile');
+      if (await snapFile.exists()) {
+        rawJson = await snapFile.readAsString();
+      }
+    }
+
+    rawJson ??= prefs.getString(_storageKey) ?? prefs.getString(_legacyStorageKey);
+
+    if (rawJson != null && rawJson.trim().isNotEmpty) {
+      try {
+        final decoded = jsonDecode(rawJson);
+        if (decoded is Map) {
+          _applyDecodedState(Map<String, dynamic>.from(decoded));
+        }
+      } catch (e) {
+        lastCloudSyncError = 'Local snapshot parse error: $e';
+      }
+    }
+
+    if (dir != null) {
+      final ackFile = File('${dir.path}/$_salesAckFile');
+      if (await ackFile.exists()) {
+        try {
+          final ackDecoded = jsonDecode(await ackFile.readAsString());
+          if (ackDecoded is List) {
+            _acknowledgedSaleIds
+              ..clear()
+              ..addAll(ackDecoded.map((e) => e.toString()));
+          }
+        } catch (_) {}
+      }
+
+      final journalFile = File('${dir.path}/$_salesJournalFile');
+      if (await journalFile.exists()) {
+        try {
+          final lines = await journalFile.readAsLines();
+          for (final line in lines) {
+            if (line.trim().isEmpty) continue;
+            final entry = jsonDecode(line);
+            if (entry is Map) {
+              final sale = SaleRecord.fromJson(Map<String, dynamic>.from(entry));
+              if (sale.id.isNotEmpty && !sales.any((s) => s.id == sale.id)) {
+                sales.add(sale);
+              }
+            }
+          }
+        } catch (_) {}
+      }
+    }
+  }
+
+  void _applyDecodedState(Map<String, dynamic> map) {
+    currentStoreId = map['currentStoreId']?.toString() ?? currentStoreId;
+    activeStoreOwnerUsername = map['activeStoreOwnerUsername']?.toString();
+    activeLicenseKey = map['activeLicenseKey']?.toString();
+    final expStr = map['licenseExpiresAt']?.toString();
+    licenseExpiresAt = expStr != null ? DateTime.tryParse(expStr) : null;
+
+    taxRate = (map['taxRate'] as num?)?.toDouble() ?? taxRate;
+    taxInclusive = map['taxInclusive'] as bool? ?? taxInclusive;
+    manualDiscount = (map['manualDiscount'] as num?)?.toDouble() ?? manualDiscount;
+    appliedDiscountCode = map['appliedDiscountCode']?.toString();
+    scaleIp = map['scaleIp']?.toString() ?? scaleIp;
+    scalePort = (map['scalePort'] as num?)?.toInt() ?? scalePort;
+
+    if (map['stores'] is List) {
+      final parsed = (map['stores'] as List)
+          .whereType()
+          .map((m) => StoreLocation.fromJson(Map<String, dynamic>.from(m)))
+          .where((s) => s.id.isNotEmpty)
           .toList();
-      if (owned.isNotEmpty) return owned;
-    }
-    if (currentUser.role == StaffRole.cashier ||
-        currentUser.role == StaffRole.manager) {
-      final sid = currentUser.storeId;
-      if (sid != null && sid.isNotEmpty) {
-        final assigned = stores.where((s) => s.id == sid).toList();
-        if (assigned.isNotEmpty) return assigned;
-      }
-    }
-    return stores;
-  }
-
-  String generateLicenseKey() {
-    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-    final seed = DateTime.now().microsecondsSinceEpoch ^
-        (generatedLicenses.length * 7919);
-    var state = seed;
-    String block() {
-      final buf = StringBuffer();
-      for (var i = 0; i < 4; i++) {
-        state = (state * 1103515245 + 12345) & 0x7fffffff;
-        buf.write(chars[state % chars.length]);
-      }
-      return buf.toString();
+      if (parsed.isNotEmpty) stores = parsed;
     }
 
-    return 'ZPOS-${block()}-${block()}-${block()}';
-  }
-
-  GeneratedLicense createGeneratedLicense({
-    required String planName,
-    required int durationDays,
-    String? customKey,
-  }) {
-    final key = (customKey == null || customKey.trim().isEmpty)
-        ? generateLicenseKey()
-        : customKey.trim().toUpperCase();
-    final lic = GeneratedLicense(
-      key: key,
-      planName: planName,
-      durationDays: durationDays,
-      createdAt: DateTime.now(),
-    );
-    generatedLicenses.insert(0, lic);
-    _syncGlobalRecord('licenses', lic.key, lic.toJson());
-    logAudit(
-      'LICENSE_GENERATED',
-      'Generated $planName ($durationDays days) key $key',
-    );
-    notifyListeners();
-    return lic;
-  }
-
-  bool redeemStoreLicenseKey(String rawKey) {
-    final key = rawKey.trim().toUpperCase();
-    if (key.isEmpty) return false;
-    final idx = generatedLicenses.indexWhere((l) => l.key == key);
-    if (idx < 0) return false;
-    final lic = generatedLicenses[idx];
-    if (lic.isRedeemed && lic.assignedStoreId != activeStoreId) {
-      return false;
+    if (map['storeOwners'] is List) {
+      storeOwners = (map['storeOwners'] as List)
+          .whereType()
+          .map((m) => StoreOwnerAccount.fromJson(Map<String, dynamic>.from(m)))
+          .where((o) => o.id.isNotEmpty)
+          .toList();
     }
-    final now = DateTime.now();
-    final base = (activeStore.licenseExpiresAt != null &&
-            activeStore.licenseExpiresAt!.isAfter(now))
-        ? activeStore.licenseExpiresAt!
-        : now;
-    final expiry = base.add(Duration(days: lic.durationDays));
-    lic.assignedStoreId = activeStore.id;
-    lic.assignedStoreName = activeStore.name;
-    lic.redeemedAt = now;
-    lic.expiresAt = expiry;
-    activeStore.licenseKey = lic.key;
-    activeStore.licenseExpiresAt = expiry;
-    _syncGlobalRecord('licenses', lic.key, lic.toJson());
-    _syncGlobalRecord('stores', activeStore.id, activeStore.toJson());
-    logAudit(
-      'LICENSE_ACTIVATED',
-      'Activated ${lic.planName} ($key) on ${activeStore.name} until ${expiry.toIso8601String().split('T').first}',
-    );
-    notifyListeners();
-    return true;
-  }
 
-  void logAudit(String action, String detail) {
-    auditLogs.insert(
-      0,
-      AuditLogEntry(
-        timestamp: DateTime.now(),
-        user: currentUser.name,
-        action: action,
-        detail: detail,
-      ),
-    );
-    if (auditLogs.length > 250) auditLogs.removeLast();
-  }
-
-  StoreLocation get activeStore =>
-      stores.firstWhere((s) => s.id == activeStoreId, orElse: () => stores.first);
-
-  StoreOwnerAccount? get activeOwnerForCurrentStore {
-    if (activeStoreOwner != null) return activeStoreOwner;
-    final ownerId = activeStore.ownerAccountId;
-    if (ownerId == null || ownerId.isEmpty) return null;
-    return storeOwnerAccounts.where((a) => a.id == ownerId).firstOrNull;
-  }
-
-  double get activeStorageQuotaMb =>
-      activeOwnerForCurrentStore?.storageQuotaMb ?? activeStore.storageQuotaMb;
-
-  double get activeStorageUsedMb =>
-      activeOwnerForCurrentStore?.storageUsedMb ?? activeStore.storageUsedMb;
-
-  double get storageRemainingMb =>
-      (activeStorageQuotaMb - activeStorageUsedMb).clamp(0, double.infinity);
-
-  bool get storageFull => storageRemainingMb <= 0.001;
-
-  bool canStoreBytes(int bytes) {
-    final mb = bytes / (1024 * 1024);
-    return (activeStorageUsedMb + mb) <= activeStorageQuotaMb + 0.0001;
-  }
-
-  void _recordStorageBytes(int bytes) {
-    final mb = bytes / (1024 * 1024);
-    final owner = activeOwnerForCurrentStore;
-    if (owner != null) {
-      owner.storageUsedMb = (owner.storageUsedMb + mb).clamp(0, 999999);
-      activeStore.storageUsedMb = owner.storageUsedMb;
-      _syncGlobalRecord('store_owners', owner.id, owner.toJson());
-    } else {
-      activeStore.storageUsedMb =
-          (activeStore.storageUsedMb + mb).clamp(0, 999999);
+    if (map['users'] is List) {
+      final parsed = (map['users'] as List)
+          .whereType()
+          .map((m) => UserAccount.fromJson(Map<String, dynamic>.from(m)))
+          .where((u) => u.id.isNotEmpty)
+          .toList();
+      if (parsed.isNotEmpty) users = parsed;
     }
-    _syncGlobalRecord('stores', activeStore.id, activeStore.toJson());
-  }
 
-  void resetStoreStorageUsage(String storeId) {
-    final idx = stores.indexWhere((s) => s.id == storeId);
-    if (idx < 0) return;
-    stores[idx].storageUsedMb = 0;
-    final ownerId = stores[idx].ownerAccountId;
-    if (ownerId != null && ownerId.isNotEmpty) {
-      final ownerIdx = storeOwnerAccounts.indexWhere((a) => a.id == ownerId);
-      if (ownerIdx >= 0) {
-        storeOwnerAccounts[ownerIdx].storageUsedMb = 0;
-        _syncGlobalRecord(
-          'store_owners',
-          storeOwnerAccounts[ownerIdx].id,
-          storeOwnerAccounts[ownerIdx].toJson(),
-        );
-      }
+    if (map['products'] is List) {
+      final parsed = (map['products'] as List)
+          .whereType()
+          .map((m) => Product.fromJson(Map<String, dynamic>.from(m)))
+          .where((p) => p.id.isNotEmpty)
+          .toList();
+      if (parsed.isNotEmpty) products = parsed;
     }
-    _syncGlobalRecord('stores', stores[idx].id, stores[idx].toJson());
-    logAudit(
-      'STORAGE_RESET',
-      'Reset used storage counter for ${stores[idx].name}',
-    );
-    notifyListeners();
-  }
 
-  void setActiveStore(String id) {
-    if (activeStoreId == id) return;
-    activeStoreId = id;
-    if (!shifts.any((s) => s.storeId == id && s.isOpen)) {
-      shifts.insert(
-        0,
-        ShiftSession(
-          id: 'SH-${100 + shifts.length + 1}',
-          storeId: id,
-          openedBy: currentUser.name,
-          openedAt: DateTime.now(),
-          openingFloat: 3000.0,
-        ),
+    if (map['customers'] is List) {
+      final parsed = (map['customers'] as List)
+          .whereType()
+          .map((m) => Customer.fromJson(Map<String, dynamic>.from(m)))
+          .where((c) => c.id.isNotEmpty)
+          .toList();
+      if (parsed.isNotEmpty) customers = parsed;
+    }
+
+    if (map['discountRules'] is List) {
+      final parsed = (map['discountRules'] as List)
+          .whereType()
+          .map((m) => DiscountRule.fromJson(Map<String, dynamic>.from(m)))
+          .where((d) => d.id.isNotEmpty)
+          .toList();
+      if (parsed.isNotEmpty) discountRules = parsed;
+    }
+
+    if (map['sales'] is List) {
+      sales = (map['sales'] as List)
+          .whereType()
+          .map((m) => SaleRecord.fromJson(Map<String, dynamic>.from(m)))
+          .where((s) => s.id.isNotEmpty)
+          .toList();
+    }
+
+    if (map['parkedCarts'] is List) {
+      parkedCarts = (map['parkedCarts'] as List)
+          .whereType()
+          .map((m) => ParkedCart.fromJson(Map<String, dynamic>.from(m)))
+          .where((p) => p.id.isNotEmpty)
+          .toList();
+    }
+
+    if (map['kitchenTickets'] is List) {
+      kitchenTickets = (map['kitchenTickets'] as List)
+          .whereType()
+          .map((m) => KitchenTicket.fromJson(Map<String, dynamic>.from(m)))
+          .where((k) => k.id.isNotEmpty)
+          .toList();
+    }
+
+    if (map['shifts'] is List) {
+      shifts = (map['shifts'] as List)
+          .whereType()
+          .map((m) => ShiftSession.fromJson(Map<String, dynamic>.from(m)))
+          .where((sh) => sh.id.isNotEmpty)
+          .toList();
+    }
+
+    if (map['stockAdjustments'] is List) {
+      stockAdjustments = (map['stockAdjustments'] as List)
+          .whereType()
+          .map((m) => StockAdjustment.fromJson(Map<String, dynamic>.from(m)))
+          .where((a) => a.id.isNotEmpty)
+          .toList();
+    }
+
+    if (map['purchaseOrders'] is List) {
+      purchaseOrders = (map['purchaseOrders'] as List)
+          .whereType()
+          .map((m) => PurchaseOrder.fromJson(Map<String, dynamic>.from(m)))
+          .where((po) => po.id.isNotEmpty)
+          .toList();
+    }
+
+    if (map['printers'] is List) {
+      final parsed = (map['printers'] as List)
+          .whereType()
+          .map((m) => PrinterDevice.fromJson(Map<String, dynamic>.from(m)))
+          .where((pr) => pr.id.isNotEmpty)
+          .toList();
+      if (parsed.isNotEmpty) printers = parsed;
+    }
+
+    if (map['generatedLicenses'] is List) {
+      generatedLicenses = (map['generatedLicenses'] as List)
+          .whereType()
+          .map((m) => GeneratedLicense.fromJson(Map<String, dynamic>.from(m)))
+          .where((l) => l.key.isNotEmpty)
+          .toList();
+    }
+
+    if (map['storagePaymentRequests'] is List) {
+      storagePaymentRequests = (map['storagePaymentRequests'] as List)
+          .whereType()
+          .map((m) => StoragePaymentRequest.fromJson(Map<String, dynamic>.from(m)))
+          .where((r) => r.id.isNotEmpty)
+          .toList();
+    }
+
+    if (map['integrations'] is Map) {
+      integrations = IntegrationSettings.fromJson(
+        Map<String, dynamic>.from(map['integrations'] as Map),
       );
     }
-    logAudit('STORE_SWITCHED', 'Switched active branch to ${activeStore.name}');
-    notifyListeners();
-    _syncPurchasingListeners();
-    unawaited(_loadLocalSales());
-  }
 
-  void addStoreLocation(StoreLocation store) {
-    if (store.ownerAccountId == null && activeStoreOwner != null) {
-      store.ownerAccountId = activeStoreOwner!.id;
-    }
-    stores.add(store);
-    _syncGlobalRecord('stores', store.id, store.toJson());
-    logAudit('STORE_ADDED', 'Added branch ${store.name}');
-    notifyListeners();
-  }
-
-  void updateStoreLocation(StoreLocation updated) {
-    final idx = stores.indexWhere((s) => s.id == updated.id);
-    if (idx < 0) return;
-    stores[idx] = updated;
-    _syncGlobalRecord('stores', updated.id, updated.toJson());
-    logAudit('STORE_UPDATED', 'Updated branch ${updated.name}');
-    notifyListeners();
-  }
-
-  void deleteStoreLocation(String storeId) {
-    if (stores.length <= 1) return;
-    final idx = stores.indexWhere((s) => s.id == storeId);
-    if (idx < 0) return;
-    final removed = stores.removeAt(idx);
-    if (activeStoreId == storeId) {
-      activeStoreId = stores.first.id;
-    }
-    _pendingOutbox.removeWhere(
-      (e) => e['collection'] == 'stores' && e['docId'] == storeId,
-    );
-    pendingOutboxCount = _pendingOutbox.length;
-    if (_firebaseBootError == null) {
-      unawaited(
-        FirebaseFirestore.instance
-            .collection('stores')
-            .doc(storeId)
-            .delete()
-            .catchError((_) {}),
+    if (map['storageSettings'] is Map) {
+      storageSettings = StorageSettings.fromJson(
+        Map<String, dynamic>.from(map['storageSettings'] as Map),
       );
     }
-    logAudit('STORE_DELETED', 'Deleted branch ${removed.name}');
-    notifyListeners();
-  }
 
-  void addStaffUser(UserAccount user) {
-    if ((user.role == StaffRole.cashier || user.role == StaffRole.manager) &&
-        (user.storeId == null || user.storeId!.isEmpty)) {
-      user.storeId = activeStoreId;
-    }
-    users.add(user);
-    _syncGlobalRecord('staff_users', user.id, user.toJson());
-    logAudit('STAFF_ADDED', 'Added staff ${user.name} (${user.role.name})');
-    notifyListeners();
-  }
-
-  void toggleStaffActive(String userId, bool active) {
-    final idx = users.indexWhere((u) => u.id == userId);
-    if (idx < 0 || users[idx].id == currentUser.id) return;
-    users[idx].active = active;
-    _syncGlobalRecord('staff_users', users[idx].id, users[idx].toJson());
-    logAudit('STAFF_STATUS', '${users[idx].name} active=$active');
-    notifyListeners();
-  }
-
-  void updateStaffUser(UserAccount updated) {
-    final idx = users.indexWhere((u) => u.id == updated.id);
-    if (idx < 0) return;
-    users[idx] = updated;
-    if (currentUser.id == updated.id) {
-      currentUser = updated;
-    }
-    _syncGlobalRecord('staff_users', updated.id, updated.toJson());
-    logAudit(
-      'STAFF_UPDATED',
-      'Updated staff ${updated.name} (${updated.role.name})',
-    );
-    notifyListeners();
-  }
-
-  void deleteStaffUser(String userId) {
-    final idx = users.indexWhere((u) => u.id == userId);
-    if (idx < 0 || users[idx].id == currentUser.id) return;
-    final removed = users.removeAt(idx);
-    _pendingOutbox.removeWhere(
-      (e) => e['collection'] == 'staff_users' && e['docId'] == userId,
-    );
-    pendingOutboxCount = _pendingOutbox.length;
-    if (_firebaseBootError == null) {
-      unawaited(
-        FirebaseFirestore.instance
-            .collection('staff_users')
-            .doc(userId)
-            .delete()
-            .catchError((_) {}),
-      );
-    }
-    logAudit('STAFF_DELETED', 'Deleted staff ${removed.name}');
-    notifyListeners();
-  }
-
-  void addDiscountRule(DiscountRule rule) {
-    discounts.add(rule);
-    logAudit('DISCOUNT_ADDED', 'Added promo ${rule.name}');
-    notifyListeners();
-  }
-
-  void toggleDiscountRule(String id, bool active) {
-    final idx = discounts.indexWhere((d) => d.id == id);
-    if (idx < 0) return;
-    discounts[idx].active = active;
-    notifyListeners();
-  }
-
-  void addPrinterDevice(PrinterDevice printer) {
-    printers.add(printer);
-    logAudit('PRINTER_ADDED', 'Added printer ${printer.name}');
-    notifyListeners();
-  }
-
-  void togglePrinterDevice(String id, bool enabled) {
-    final idx = printers.indexWhere((p) => p.id == id);
-    if (idx < 0) return;
-    printers[idx].enabled = enabled;
-    notifyListeners();
-  }
-
-  void updateIntegrations(void Function(IntegrationSettings s) update) {
-    update(integrations);
-    logAudit(
-      'INTEGRATIONS_SAVED',
-      'Updated Maya / ECPay / GCash API credentials',
-    );
-    notifyListeners();
-  }
-
-  void updateStorageSettings(void Function(StorageSettings s) update) {
-    update(storageSettings);
-    storageSettings.lastSyncAt = DateTime.now();
-    storageSettings.lastSyncStatus =
-        'Connected · Saved (${DateTime.now().hour.toString().padLeft(2, '0')}:${DateTime.now().minute.toString().padLeft(2, '0')})';
-    logAudit(
-      'STORAGE_SAVED',
-      'Updated cloud storage (${storageSettings.provider} · ${storageSettings.bucket})',
-    );
-    notifyListeners();
-  }
-
-  void submitStoragePaymentRequest({
-    required double requestedGb,
-    required String paymentMethod,
-    required String referenceCode,
-    String? receiptImagePath,
-    String? receiptImageBase64,
-  }) {
-    final owner = activeOwnerForCurrentStore;
-    final req = StoragePaymentRequest(
-      id: 'PAY-${DateTime.now().millisecondsSinceEpoch}',
-      storeId: activeStore.id,
-      storeName: activeStore.name,
-      ownerName: owner?.fullName ?? currentUser.name,
-      ownerEmail: owner?.email ?? '',
-      referenceCode: referenceCode.trim(),
-      requestedGb: requestedGb,
-      amount: requestedGb * storageSettings.pricePerGbMonthly,
-      paymentMethod: paymentMethod,
-      receiptImagePath: receiptImagePath,
-      receiptImageBase64: receiptImageBase64,
-      submittedAt: DateTime.now(),
-    );
-    paymentRequests.insert(0, req);
-    _syncGlobalRecord('payment_requests', req.id, req.toJson());
-    logAudit(
-      'PAYMENT_SUBMITTED',
-      '${activeStore.name} submitted $currencySymbol${req.amount.toStringAsFixed(2)} for +${requestedGb.toStringAsFixed(1)} GB ($paymentMethod)',
-    );
-    notifyListeners();
-  }
-
-  void approvePayment(String requestId, {String? note}) {
-    final idx = paymentRequests.indexWhere((r) => r.id == requestId);
-    if (idx < 0) return;
-    final req = paymentRequests[idx];
-    if (req.status == 'Approved') return;
-    req.status = 'Approved';
-    req.adminNote = note;
-    req.reviewedAt = DateTime.now();
-    final addedMb = req.requestedGb * 1024.0;
-    final storeIdx = stores.indexWhere((s) => s.id == req.storeId);
-    if (storeIdx >= 0) {
-      stores[storeIdx].storageQuotaMb += addedMb;
-      final ownerId = stores[storeIdx].ownerAccountId;
-      if (ownerId != null && ownerId.isNotEmpty) {
-        final ownerIdx = storeOwnerAccounts.indexWhere((a) => a.id == ownerId);
-        if (ownerIdx >= 0) {
-          storeOwnerAccounts[ownerIdx].storageQuotaMb += addedMb;
-          stores[storeIdx].storageQuotaMb =
-              storeOwnerAccounts[ownerIdx].storageQuotaMb;
-          _syncGlobalRecord(
-            'store_owners',
-            storeOwnerAccounts[ownerIdx].id,
-            storeOwnerAccounts[ownerIdx].toJson(),
-          );
+    _pendingOutbox.clear();
+    _pendingOutboxIndex.clear();
+    if (map['pendingOutbox'] is List) {
+      for (final item in (map['pendingOutbox'] as List).whereType()) {
+        final entry = Map<String, dynamic>.from(item);
+        final col = entry['collection']?.toString() ?? '';
+        final docId = entry['docId']?.toString() ?? '';
+        if (col.isNotEmpty && docId.isNotEmpty) {
+          final key = _outboxKey(col, docId);
+          _pendingOutbox.add(entry);
+          _pendingOutboxIndex[key] = entry;
         }
       }
-      _syncGlobalRecord(
-        'stores',
-        stores[storeIdx].id,
-        stores[storeIdx].toJson(),
-      );
     }
-    _syncGlobalRecord('payment_requests', req.id, req.toJson());
-    logAudit(
-      'PAYMENT_APPROVED',
-      'Approved ${req.id} (+${req.requestedGb.toStringAsFixed(1)} GB / +${addedMb.toStringAsFixed(0)} MB) for ${req.storeName}',
+  }
+
+  Map<String, dynamic> toSnapshotMap() => {
+        'currentStoreId': currentStoreId,
+        'activeStoreOwnerUsername': activeStoreOwnerUsername,
+        'activeLicenseKey': activeLicenseKey,
+        'licenseExpiresAt': licenseExpiresAt?.toIso8601String(),
+        'taxRate': taxRate,
+        'taxInclusive': taxInclusive,
+        'manualDiscount': manualDiscount,
+        'appliedDiscountCode': appliedDiscountCode,
+        'scaleIp': scaleIp,
+        'scalePort': scalePort,
+        'stores': stores.map((s) => s.toJson()).toList(),
+        'storeOwners': storeOwners.map((o) => o.toJson()).toList(),
+        'users': users.map((u) => u.toJson()).toList(),
+        'products': products.map((p) => p.toJson()).toList(),
+        'customers': customers.map((c) => c.toJson()).toList(),
+        'discountRules': discountRules.map((d) => d.toJson()).toList(),
+        'sales': sales.map((s) => s.toJson()).toList(),
+        'parkedCarts': parkedCarts.map((p) => p.toJson()).toList(),
+        'kitchenTickets': kitchenTickets.map((k) => k.toJson()).toList(),
+        'shifts': shifts.map((sh) => sh.toJson()).toList(),
+        'stockAdjustments': stockAdjustments.map((a) => a.toJson()).toList(),
+        'purchaseOrders': purchaseOrders.map((po) => po.toJson()).toList(),
+        'printers': printers.map((pr) => pr.toJson()).toList(),
+        'generatedLicenses': generatedLicenses.map((l) => l.toJson()).toList(),
+        'storagePaymentRequests': storagePaymentRequests.map((r) => r.toJson()).toList(),
+        'integrations': integrations.toJson(),
+        'storageSettings': storageSettings.toJson(),
+        'pendingOutbox': _pendingOutbox,
+        'savedAtIso': DateTime.now().toIso8601String(),
+      };
+
+  Future<void> saveLocalSnapshot() async {
+    if (_isDisposed) return;
+    final raw = jsonEncode(toSnapshotMap());
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_storageKey, raw);
+
+    final dir = await _getAppDocDir();
+    if (dir != null) {
+      final snapFile = File('${dir.path}/$_snapshotFile');
+      await snapFile.writeAsString(raw, flush: true);
+    }
+  }
+
+  Future<void> _appendSaleToJournal(SaleRecord sale) async {
+    final dir = await _getAppDocDir();
+    if (dir == null) return;
+    final journalFile = File('${dir.path}/$_salesJournalFile');
+    await journalFile.writeAsString('${jsonEncode(sale.toJson())}\n', mode: FileMode.append, flush: true);
+  }
+
+  Future<void> _markSaleAcknowledged(String saleId) async {
+    if (saleId.isEmpty) return;
+    _acknowledgedSaleIds.add(saleId);
+    final dir = await _getAppDocDir();
+    if (dir == null) return;
+    final ackFile = File('${dir.path}/$_salesAckFile');
+    await ackFile.writeAsString(jsonEncode(_acknowledgedSaleIds.toList()), flush: true);
+  }
+
+  void _enqueueFirestoreWrite(String collection, String docId, Map<String, dynamic> data) {
+    if (collection.isEmpty || docId.isEmpty) return;
+    final key = _outboxKey(collection, docId);
+    final entry = <String, dynamic>{
+      'collection': collection,
+      'docId': docId,
+      'data': Map<String, dynamic>.from(data),
+      'queuedAtIso': DateTime.now().toIso8601String(),
+    };
+    final existing = _pendingOutboxIndex[key];
+    if (existing != null) {
+      existing['data'] = entry['data'];
+      existing['queuedAtIso'] = entry['queuedAtIso'];
+    } else {
+      _pendingOutbox.add(entry);
+      _pendingOutboxIndex[key] = entry;
+    }
+    unawaited(saveLocalSnapshot());
+    unawaited(flushOutbox());
+  }
+
+  Future<void> flushOutbox({bool force = false}) async {
+    if (_isDisposed || _isFlushingOutbox || _pendingOutbox.isEmpty) return;
+    if (!force && _nextOutboxRetryAt != null && DateTime.now().isBefore(_nextOutboxRetryAt!)) {
+      return;
+    }
+
+    _isFlushingOutbox = true;
+    bool stateChanged = false;
+    try {
+      final firestore = FirebaseFirestore.instance;
+      final snapshotQueue = List>.from(_pendingOutbox);
+
+      for (final entry in snapshotQueue) {
+        if (_isDisposed) break;
+        final col = entry['collection']?.toString() ?? '';
+        final docId = entry['docId']?.toString() ?? '';
+        final rawData = entry['data'];
+        if (col.isEmpty || docId.isEmpty || rawData is! Map) continue;
+
+        final payload = Map<String, dynamic>.from(rawData);
+        await firestore.collection(col).doc(docId).set(payload, SetOptions(merge: true));
+
+        final key = _outboxKey(col, docId);
+        _pendingOutbox.remove(entry);
+        _pendingOutboxIndex.remove(key);
+        stateChanged = true;
+
+        if (col == 'sales') {
+          await _markSaleAcknowledged(docId);
+          final idx = sales.indexWhere((s) => s.id == docId);
+          if (idx != -1 && !sales[idx].syncedToCloud) {
+            sales[idx] = sales[idx].copyWith(syncedToCloud: true);
+            stateChanged = true;
+          }
+        }
+      }
+
+      _nextOutboxRetryAt = null;
+      _outboxBackoffSeconds = 10;
+      lastCloudSyncIso = DateTime.now().toIso8601String();
+      lastCloudSyncError = null;
+    } catch (e) {
+      lastCloudSyncError = e.toString();
+      _nextOutboxRetryAt = DateTime.now().add(Duration(seconds: _outboxBackoffSeconds));
+      _outboxBackoffSeconds = (_outboxBackoffSeconds * 2).clamp(10, 120);
+    } finally {
+      _isFlushingOutbox = false;
+      if (stateChanged && !_isDisposed) {
+        notifyPersistent();
+      }
+    }
+  }
+
+  Future<void> _replayUnacknowledgedLocalSales() async {
+    if (_isDisposed) return;
+    for (final sale in sales) {
+      if (sale.id.isEmpty) continue;
+      if (!sale.syncedToCloud && !_acknowledgedSaleIds.contains(sale.id)) {
+        _enqueueFirestoreWrite('sales', sale.id, sale.toJson());
+      }
+    }
+    await flushOutbox();
+  }
+
+  Future<void> _syncSnapshotToFirestore() async {
+    if (_isDisposed || isSyncingCloud) return;
+    isSyncingCloud = true;
+    try {
+      final firestore = FirebaseFirestore.instance;
+      final payload = {
+        'storeId': currentStoreId,
+        'activeStoreOwnerUsername': activeStoreOwnerUsername,
+        'taxRate': taxRate,
+        'taxInclusive': taxInclusive,
+        'integrations': integrations.toJson(),
+        'storageSettings': storageSettings.toJson(),
+        'updatedAtIso': DateTime.now().toIso8601String(),
+      };
+      await firestore
+          .collection('pos_snapshots')
+          .doc(currentStoreId)
+          .set(payload, SetOptions(merge: true));
+      lastCloudSyncIso = DateTime.now().toIso8601String();
+      lastCloudSyncError = null;
+    } catch (e) {
+      lastCloudSyncError = e.toString();
+    } finally {
+      isSyncingCloud = false;
+    }
+  }
+
+  void _syncPurchasingListeners() {
+    for (final sub in _purchasingSubs) {
+      unawaited(sub.cancel());
+    }
+    _purchasingSubs.clear();
+
+    final firestore = FirebaseFirestore.instance;
+
+    _purchasingSubs.add(
+      firestore.collection('products').snapshots().listen((snap) {
+        if (_isDisposed) return;
+        bool changed = false;
+        for (final change in snap.docChanges) {
+          final docId = change.doc.id;
+          if (_hasPendingWrite('products', docId)) continue;
+          final data = change.doc.data();
+          if (data == null) continue;
+          final remote = Product.fromJson({...data, 'id': data['id'] ?? docId});
+          final idx = products.indexWhere((p) => p.id == remote.id);
+          if (idx == -1) {
+            products.add(remote);
+            changed = true;
+          } else if (_parseEpochMs(remote.updatedAtIso) > _parseEpochMs(products[idx].updatedAtIso)) {
+            products[idx] = remote;
+            changed = true;
+          }
+        }
+        if (changed) notifyUiOnly();
+      }),
     );
-    notifyListeners();
+
+    _purchasingSubs.add(
+      firestore.collection('stores').snapshots().listen((snap) {
+        if (_isDisposed) return;
+        bool changed = false;
+        for (final doc in snap.docs) {
+          final id = doc.id;
+          if (_hasPendingWrite('stores', id)) continue;
+          final remote = StoreLocation.fromJson({...doc.data(), 'id': doc.data()['id'] ?? id});
+          final idx = stores.indexWhere((s) => s.id == remote.id);
+          if (idx == -1) {
+            stores.add(remote);
+            changed = true;
+          } else if (_parseEpochMs(remote.updatedAtIso) > _parseEpochMs(stores[idx].updatedAtIso)) {
+            stores[idx] = remote;
+            changed = true;
+          }
+        }
+        if (changed) notifyUiOnly();
+      }),
+    );
+
+    _purchasingSubs.add(
+      firestore.collection('customers').snapshots().listen((snap) {
+        if (_isDisposed) return;
+        bool changed = false;
+        for (final doc in snap.docs) {
+          final id = doc.id;
+          if (_hasPendingWrite('customers', id)) continue;
+          final remote = Customer.fromJson({...doc.data(), 'id': doc.data()['id'] ?? id});
+          final idx = customers.indexWhere((c) => c.id == remote.id);
+          if (idx == -1) {
+            customers.add(remote);
+            changed = true;
+          } else if (_parseEpochMs(remote.updatedAtIso) > _parseEpochMs(customers[idx].updatedAtIso)) {
+            customers[idx] = remote;
+            changed = true;
+          }
+        }
+        if (changed) notifyUiOnly();
+      }),
+    );
+
+    _purchasingSubs.add(
+      firestore.collection('shifts').snapshots().listen((snap) {
+        if (_isDisposed) return;
+        bool changed = false;
+        for (final doc in snap.docs) {
+          final id = doc.id;
+          if (_hasPendingWrite('shifts', id)) continue;
+          final remote = ShiftSession.fromJson({...doc.data(), 'id': doc.data()['id'] ?? id});
+          final idx = shifts.indexWhere((s) => s.id == remote.id);
+          if (idx == -1) {
+            shifts.add(remote);
+            changed = true;
+          } else if (_parseEpochMs(remote.updatedAtIso) > _parseEpochMs(shifts[idx].updatedAtIso)) {
+            shifts[idx] = remote;
+            changed = true;
+          }
+        }
+        if (changed) notifyUiOnly();
+      }),
+    );
+
+    _purchasingSubs.add(
+      firestore.collection('licenses').snapshots().listen((snap) {
+        if (_isDisposed) return;
+        bool changed = false;
+        for (final doc in snap.docs) {
+          final key = doc.id;
+          if (_hasPendingWrite('licenses', key)) continue;
+          final remote = GeneratedLicense.fromJson({...doc.data(), 'key': doc.data()['key'] ?? key});
+          final idx = generatedLicenses.indexWhere((l) => l.key == remote.key);
+          if (idx == -1) {
+            generatedLicenses.add(remote);
+            changed = true;
+          } else if (_parseEpochMs(remote.updatedAtIso) > _parseEpochMs(generatedLicenses[idx].updatedAtIso)) {
+            generatedLicenses[idx] = remote;
+            changed = true;
+          }
+        }
+        if (changed) notifyUiOnly();
+      }),
+    );
+
+    _purchasingSubs.add(
+      firestore.collection('storage_payment_requests').snapshots().listen((snap) {
+        if (_isDisposed) return;
+        bool changed = false;
+        for (final doc in snap.docs) {
+          final id = doc.id;
+          if (_hasPendingWrite('storage_payment_requests', id)) continue;
+          final remote = StoragePaymentRequest.fromJson({...doc.data(), 'id': doc.data()['id'] ?? id});
+          final idx = storagePaymentRequests.indexWhere((r) => r.id == remote.id);
+          if (idx == -1) {
+            storagePaymentRequests.add(remote);
+            changed = true;
+          } else if (_parseEpochMs(remote.updatedAtIso) > _parseEpochMs(storagePaymentRequests[idx].updatedAtIso)) {
+            storagePaymentRequests[idx] = remote;
+            changed = true;
+          }
+        }
+        if (changed) notifyUiOnly();
+      }),
+    );
   }
 
-  void rejectPayment(String requestId, {String? note}) {
-    final idx = paymentRequests.indexWhere((r) => r.id == requestId);
-    if (idx < 0) return;
-    final req = paymentRequests[idx];
-    req.status = 'Rejected';
-    req.adminNote = note;
-    req.reviewedAt = DateTime.now();
-    _syncGlobalRecord('payment_requests', req.id, req.toJson());
-    logAudit('PAYMENT_REJECTED', 'Rejected ${req.id} for ${req.storeName}');
-    notifyListeners();
-  }
-
-  double get scaleLiveWeightKg => bluetoothScale.connected
-      ? bluetoothScale.liveWeightKg
-      : (_scaleClient?.liveWeightKg ?? 0.0);
-  bool get scaleStable => bluetoothScale.connected
-      ? bluetoothScale.stable
-      : (_scaleClient?.stable ?? false);
-  bool get scaleConnected =>
-      bluetoothScale.connected || (_scaleClient?.connected ?? false);
-  String get scaleStatus => bluetoothScale.connected
-      ? bluetoothScale.statusMessage
-      : (_scaleClient?.statusMessage ?? 'Offline');
-  String get scaleIp => _scaleClient?.ip ?? '192.168.4.1';
-  int get scalePort => _scaleClient?.port ?? 80;
-  bool get scaleEnabled => _scaleClient?.enabled ?? false;
-
-  void updateScaleConfig({
+  void configureScaleConnection({
     required String ip,
-    required int port,
-    required bool enabled,
+    int port = 80,
+    bool notify = true,
   }) {
-    _scaleClient
-      ?..ip = ip
-      ..port = port
-      ..enabled = enabled;
-    _scaleClient?.start();
-    notifyListeners();
-  }
+    scaleIp = ip.trim();
+    scalePort = port;
+    _scaleClient?.stop();
+    _scaleClient = null;
 
-  Future<bool> tareScale() async {
-    if (bluetoothScale.connected) {
-      return bluetoothScale.tare();
-    }
-    return (_scaleClient?.sendCommand('tare')) ?? Future.value(false);
-  }
-
-  Future<bool> zeroScale() async {
-    if (bluetoothScale.connected) {
-      return bluetoothScale.zero();
-    }
-    return (_scaleClient?.sendCommand('zero')) ?? Future.value(false);
-  }
-
-  ShiftSession? get currentShift =>
-      shifts.where((s) => s.storeId == activeStoreId && s.isOpen).firstOrNull;
-
-  void openShift(double openingFloat) {
-    if (currentShift != null) return;
-    final shift = ShiftSession(
-      id: 'SH-${100 + shifts.length + 1}',
-      storeId: activeStoreId,
-      openedBy: currentUser.name,
-      openedAt: DateTime.now(),
-      openingFloat: openingFloat,
-    );
-    shifts.insert(0, shift);
-    _syncGlobalRecord('shifts', shift.id, shift.toJson());
-    logAudit('SHIFT_OPENED', 'Opened shift with float ${fmt(openingFloat)}');
-    notifyListeners();
-  }
-
-  void addCashMovement(String type, double amount, String reason) {
-    final shift = currentShift;
-    if (shift == null || amount <= 0) return;
-    shift.movements.add(
-      CashDrawerMovement(
-        timestamp: DateTime.now(),
-        type: type,
-        amount: amount,
-        reason: reason,
-        user: currentUser.name,
-      ),
-    );
-    _syncGlobalRecord('shifts', shift.id, shift.toJson());
-    logAudit('DRAWER_$type', '${fmt(amount)} · $reason');
-    notifyListeners();
-  }
-
-  double get currentShiftCashSales {
-    final shift = currentShift;
-    if (shift == null) return 0;
-    return sales
-        .where(
-          (s) =>
-              s.storeId == activeStoreId &&
-              !s.refunded &&
-              s.timestamp.isAfter(shift.openedAt),
-        )
-        .fold(0.0, (sum, s) {
-      final cashPaid = s.payments
-          .where((p) => p.method == 'Cash')
-          .fold(0.0, (a, b) => a + b.amount);
-      return sum + (cashPaid - s.changeDue).clamp(0, double.infinity);
-    });
-  }
-
-  double get expectedDrawerCash {
-    final shift = currentShift;
-    if (shift == null) return 0;
-    return shift.openingFloat + currentShiftCashSales + shift.netMovements;
-  }
-
-  void closeShift(double countedCash) {
-    final shift = currentShift;
-    if (shift == null) return;
-    shift.closedAt = DateTime.now();
-    shift.closedBy = currentUser.name;
-    shift.countedCash = countedCash;
-    _syncGlobalRecord('shifts', shift.id, shift.toJson());
-    logAudit(
-      'SHIFT_CLOSED',
-      'Closed ${shift.id}. Expected ${fmt(expectedDrawerCash)}, Counted ${fmt(countedCash)}',
-    );
-    notifyListeners();
-  }
-
-  List<String> get categories {
-    final set = <String>{'All'};
-    for (final p in storeProducts) {
-      if (p.active) set.add(p.category);
-    }
-    return set.toList();
-  }
-
-  List<Product> get storeProducts {
-    final direct = products.where((p) => p.storeId == activeStoreId).toList();
-    if (direct.isNotEmpty) return direct;
-    final ownerId = activeOwnerForCurrentStore?.id;
-    if (ownerId != null && ownerId.isNotEmpty) {
-      final siblingIds = stores
-          .where((s) => s.ownerAccountId == ownerId)
-          .map((s) => s.id)
-          .toSet();
-      return products.where((p) => siblingIds.contains(p.storeId)).toList();
-    }
-    return direct;
-  }
-
-  List<Product> get filteredProducts {
-    final q = searchQuery.trim().toLowerCase();
-    return storeProducts.where((p) {
-      if (!p.active) return false;
-      if (showFavoritesOnly && !favoriteProductIds.contains(p.id)) {
-        return false;
-      }
-      if (selectedCategory != 'All' && p.category != selectedCategory) {
-        return false;
-      }
-      if (q.isEmpty) return true;
-      return p.name.toLowerCase().contains(q) ||
-          p.sku.toLowerCase().contains(q) ||
-          p.barcode.toLowerCase().contains(q) ||
-          p.category.toLowerCase().contains(q);
-    }).toList();
-  }
-
-  void toggleFavorite(String productId) {
-    if (!favoriteProductIds.remove(productId)) {
-      favoriteProductIds.add(productId);
-    }
-    notifyListeners();
-  }
-
-  void setCategory(String category) {
-    selectedCategory = category;
-    notifyListeners();
-  }
-
-  void setSearchQuery(String query) {
-    searchQuery = query;
-    notifyListeners();
-  }
-
-  void setOrderType(String type) {
-    activeOrderType = type;
-    notifyListeners();
-  }
-
-  void addToCart(
-    Product product, {
-    ProductVariant? variant,
-    List<ModifierOption> selectedModifiers = const [],
-    double quantity = 1,
-    String note = '',
-  }) {
-    final candidate = CartItem(
-      product: product,
-      variant: variant,
-      selectedModifiers: selectedModifiers,
-      quantity: quantity,
-      note: note,
-    );
-    final idx = cart.indexWhere((c) => c.lineKey == candidate.lineKey);
-    if (idx >= 0) {
-      cart[idx] = cart[idx].copyWith(quantity: cart[idx].quantity + quantity);
+    if (scaleIp.isNotEmpty) {
+      _scaleClient = Esp32ScaleClient(
+        ip: scaleIp,
+        port: scalePort,
+        onUpdate: (reading) {
+          if (_isDisposed) return;
+          scaleReading = reading;
+          notifyUiOnly();
+        },
+      )..start();
     } else {
-      cart.add(candidate);
+      scaleReading = Esp32ScaleReading(
+        weightKg: 0.0,
+        stable: false,
+        connected: false,
+        updatedAtIso: DateTime.now().toIso8601String(),
+      );
     }
-    registerInteraction();
-    notifyListeners();
+
+    if (notify) {
+      notifyPersistent();
+    }
   }
 
-  bool scanBarcode(String code) {
-    final cleaned = code.trim();
-    if (cleaned.isEmpty) return false;
-    for (final p in storeProducts) {
-      if (!p.active) continue;
-      if (p.barcode == cleaned ||
-          p.sku.toLowerCase() == cleaned.toLowerCase()) {
-        addToCart(p);
+  bool loginSuperAdmin(String passcode) {
+    if (passcode == superAdminPasscode) {
+      isSuperAdminAuthenticated = true;
+      notifyUiOnly();
+      return true;
+    }
+    return false;
+  }
+
+  void logoutSuperAdmin() {
+    isSuperAdminAuthenticated = false;
+    notifyUiOnly();
+  }
+
+  bool loginWithPin(String pin) {
+    for (final u in users) {
+      if (u.active && u.pin == pin.trim()) {
+        currentUser = u;
+        notifyUiOnly();
         return true;
-      }
-      for (final v in p.variants) {
-        if (v.barcode == cleaned ||
-            v.sku.toLowerCase() == cleaned.toLowerCase()) {
-          addToCart(p, variant: v);
-          return true;
-        }
       }
     }
     return false;
   }
 
-  void updateCartLine(
-    int index, {
-    double? quantity,
+  void logoutUser() {
+    currentUser = null;
+    notifyUiOnly();
+  }
+
+  void setSearchQuery(String query) {
+    searchQuery = query;
+    notifyUiOnly();
+  }
+
+  void setSelectedCategory(String category) {
+    selectedCategory = category;
+    notifyUiOnly();
+  }
+
+  void addToCart(
+    Product product, {
+    double quantity = 1.0,
+    ProductVariant? variant,
+    List<ModifierOption> modifiers = const [],
     String? note,
-    double? itemDiscount,
   }) {
+    if (quantity <= 0) return;
+    final newItem = CartItem(
+      product: product,
+      quantity: quantity,
+      selectedVariant: variant,
+      selectedModifiers: modifiers,
+      note: note,
+    );
+
+    final idx = cart.indexWhere((c) => c.configurationKey == newItem.configurationKey);
+    if (idx != -1) {
+      cart[idx] = cart[idx].copyWith(quantity: cart[idx].quantity + quantity);
+    } else {
+      cart.add(newItem);
+    }
+    notifyUiOnly();
+  }
+
+  void updateCartQuantity(int index, double quantity) {
     if (index < 0 || index >= cart.length) return;
-    if (quantity != null && quantity <= 0) {
+    if (quantity <= 0) {
       cart.removeAt(index);
     } else {
-      cart[index] = cart[index].copyWith(
-        quantity: quantity,
-        note: note,
-        itemDiscount: itemDiscount,
-      );
+      cart[index] = cart[index].copyWith(quantity: quantity);
     }
-    notifyListeners();
+    notifyUiOnly();
   }
 
   void clearCart() {
     cart.clear();
-    selectedDiscount = null;
-    pointsToRedeem = 0;
-    notifyListeners();
-  }
-
-  void parkCurrentCart(String label) {
-    if (cart.isEmpty) return;
-    parkedCarts.insert(
-      0,
-      ParkedCart(
-        id: 'PK-${DateTime.now().millisecondsSinceEpoch % 100000}',
-        label: label.trim().isEmpty ? tableOrBuzzer : label.trim(),
-        orderType: activeOrderType,
-        customer: selectedCustomer,
-        items: List<CartItem>.from(cart),
-        savedAt: DateTime.now(),
-      ),
-    );
-    clearCart();
-    logAudit('ORDER_PARKED', 'Parked ticket "$label"');
-  }
-
-  Future<ParkedCart> createKioskOrder({
-    required String guestName,
-    required String orderType,
-    String orderNote = '',
-  }) async {
-    final ticketNumber = 'KSK-${DateTime.now().millisecondsSinceEpoch % 10000}';
-    final label = guestName.trim().isEmpty
-        ? '$ticketNumber · Self-Service'
-        : '${guestName.trim()} ($ticketNumber)';
-    final parked = ParkedCart(
-      id: ticketNumber,
-      label: label,
-      orderType: orderType,
-      customer: selectedCustomer,
-      items: List<CartItem>.from(cart),
-      savedAt: DateTime.now(),
-      source: 'Kiosk',
-      orderNote: orderNote.trim().isEmpty ? null : orderNote.trim(),
-    );
-    parkedCarts.insert(0, parked);
-    clearCart();
-    _syncPurchasing(
-      'kiosk_orders',
-      parked.id,
-      {
-        ...parked.toJson(),
-        'status': 'Queued',
-      },
-      'KIOSK_ORDER_SUBMITTED',
-    );
-    logAudit(
-      'KIOSK_ORDER_SUBMITTED',
-      'Kiosk order ${parked.id} (${parked.label}) · ${fmt(parked.total)}',
-    );
-    notifyListeners();
-    return parked;
-  }
-
-  void restoreParkedCart(ParkedCart parked) {
-    cart
-      ..clear()
-      ..addAll(parked.items);
-    activeOrderType = parked.orderType;
-    tableOrBuzzer = parked.label;
-    selectedCustomer = parked.customer;
-    parkedCarts.removeWhere((p) => p.id == parked.id);
-    if (parked.source == 'Kiosk') {
-      _syncPurchasing(
-        'kiosk_orders',
-        parked.id,
-        {
-          ...parked.toJson(),
-          'status': 'Claimed',
-        },
-        'KIOSK_ORDER_CLAIMED',
-      );
-    }
-    notifyListeners();
+    manualDiscount = 0.0;
+    appliedDiscountCode = null;
+    selectedCustomer = null;
+    notifyUiOnly();
   }
 
   void selectCustomer(Customer? customer) {
     selectedCustomer = customer;
-    pointsToRedeem = 0;
-    notifyListeners();
+    notifyUiOnly();
   }
 
-  void addCustomer(Customer customer) {
-    customers.insert(0, customer);
-    selectedCustomer = customer;
-    _syncGlobalRecord('customers', customer.id, customer.toJson());
-    logAudit('CUSTOMER_ADDED', 'Added customer ${customer.name}');
-    notifyListeners();
+  void applyDiscountCode(String? code) {
+    appliedDiscountCode = (code == null || code.trim().isEmpty) ? null : code.trim().toUpperCase();
+    notifyUiOnly();
   }
 
-  void setDiscount(DiscountRule? rule) {
-    selectedDiscount = rule;
-    notifyListeners();
+  void setManualDiscount(double amount) {
+    manualDiscount = amount < 0 ? 0.0 : amount;
+    notifyUiOnly();
   }
 
-  bool applyPromoCode(String code) {
-    final normalized = code.trim().toUpperCase();
-    if (normalized.isEmpty) return false;
-    final match = discounts
-        .where(
-          (d) =>
-              d.active &&
-              d.promoCode != null &&
-              d.promoCode!.toUpperCase() == normalized &&
-              cartSubtotal >= d.minSubtotal,
-        )
-        .firstOrNull;
-    if (match == null) return false;
-    selectedDiscount = match;
-    notifyListeners();
-    return true;
-  }
-
-  void setPointsToRedeem(int points) {
-    final maxPoints = selectedCustomer?.points ?? 0;
-    pointsToRedeem = points.clamp(0, maxPoints);
-    notifyListeners();
-  }
-
-  double get cartSubtotal => cart.fold(0.0, (s, i) => s + i.lineSubtotal);
-
-  double get cartDiscountAmount {
-    final d = selectedDiscount;
-    if (d == null || cartSubtotal < d.minSubtotal) return 0;
-    final raw = d.isPercent ? cartSubtotal * (d.value / 100.0) : d.value;
-    return raw.clamp(0, cartSubtotal);
-  }
-
-  double get pointsDiscountValue {
-    final maxAllowed =
-        (cartSubtotal - cartDiscountAmount).clamp(0, double.infinity);
-    return (pointsToRedeem * pointRedemptionValue).clamp(0, maxAllowed);
-  }
-
-  double get discountedSubtotal =>
-      (cartSubtotal - cartDiscountAmount - pointsDiscountValue)
-          .clamp(0, double.infinity);
-
-  double get cartServiceCharge =>
-      serviceChargeEnabled ? discountedSubtotal * serviceChargeRate : 0;
-
-  double get cartTax {
-    if (!taxEnabled || discountedSubtotal <= 0) return 0;
-    if (taxInclusive) {
-      return discountedSubtotal - (discountedSubtotal / (1 + taxRate));
+  void _deductStockForItems(List<CartItem> items) {
+    for (final item in items) {
+      if (item.product.isComposite && item.product.components.isNotEmpty) {
+        for (final comp in item.product.components) {
+          final compIdx = products.indexWhere((p) => p.id == comp.productId);
+          if (compIdx != -1 && products[compIdx].trackInventory) {
+            final nextStock = (products[compIdx].stock - (comp.quantity * item.quantity))
+                .clamp(0.0, double.infinity);
+            products[compIdx] = products[compIdx].copyWith(stock: nextStock);
+            _enqueueFirestoreWrite('products', products[compIdx].id, products[compIdx].toJson());
+          }
+        }
+      } else {
+        final pIdx = products.indexWhere((p) => p.id == item.product.id);
+        if (pIdx != -1 && products[pIdx].trackInventory) {
+          final nextStock = (products[pIdx].stock - item.quantity).clamp(0.0, double.infinity);
+          products[pIdx] = products[pIdx].copyWith(stock: nextStock);
+          _enqueueFirestoreWrite('products', products[pIdx].id, products[pIdx].toJson());
+        }
+      }
     }
-    return discountedSubtotal * taxRate;
   }
 
-  double get cartTotal =>
-      discountedSubtotal +
-      cartServiceCharge +
-      (taxInclusive ? 0 : cartTax);
-
-  int get cartItemCount => cart.fold(0, (s, i) => s + i.quantity.ceil());
-
-  Future<SaleRecord?> completeSale(List<PaymentSplit> payments) async {
-    if (cart.isEmpty) return null;
-    if (storageFull) {
-      logAudit(
-        'STORAGE_QUOTA_BLOCKED',
-        'Blocked sale: ${activeStore.name} reached ${activeStorageQuotaMb.toStringAsFixed(0)} MB limit',
-      );
-      return null;
-    }
-
-    final totalDue = cartTotal;
-    final totalPaid = payments.fold(0.0, (s, p) => s + p.amount);
-    final changeDue = (totalPaid - totalDue).clamp(0.0, double.infinity);
-
-    final itemsCopy = cart
-        .map(
-          (c) => CartItem(
-            product: c.product,
-            variant: c.variant,
-            selectedModifiers: List<ModifierOption>.from(c.selectedModifiers),
-            quantity: c.quantity,
-            note: c.note,
-            itemDiscount: c.itemDiscount,
-          ),
-        )
-        .toList();
-
-    for (final item in itemsCopy) {
-      _deductStockForItem(item);
-    }
-
-    final totalCost = itemsCopy.fold(0.0, (s, i) => s + i.lineCost);
-    final receiptId = 'ZR-${nextReceiptNumber++}';
-
-    if (selectedCustomer != null) {
-      selectedCustomer!.points -= pointsToRedeem;
-      final earned = (totalDue * pointsPerCurrency).floor();
-      selectedCustomer!.points += earned;
-      selectedCustomer!.totalSpent += totalDue;
-      selectedCustomer!.visits += 1;
-      _syncGlobalRecord(
-        'customers',
-        selectedCustomer!.id,
-        selectedCustomer!.toJson(),
-      );
-    }
+  Future<SaleRecord> checkout({
+    required String paymentMethod,
+    List<PaymentSplit> splits = const [],
+    double? amountTendered,
+    bool createKitchenTicket = false,
+    String? kitchenOrderLabel,
+  }) async {
+    final nowIso = DateTime.now().toIso8601String();
+    final saleId = 'SALE-${DateTime.now().millisecondsSinceEpoch}';
+    final sub = subtotal;
+    final disc = discountAmount;
+    final tax = taxAmount;
+    final tot = grandTotal;
+    final tendered = amountTendered ??
+        (splits.isNotEmpty
+            ? splits.fold<double>(0.0, (sum, s) => sum + s.amount)
+            : tot);
+    final change = (tendered - tot) > 0 ? (tendered - tot) : 0.0;
 
     final sale = SaleRecord(
-      id: receiptId,
-      storeId: activeStoreId,
-      timestamp: DateTime.now(),
-      cashierName: currentUser.name,
-      orderType: activeOrderType,
-      tableOrBuzzer: tableOrBuzzer,
-      customer: selectedCustomer,
-      items: itemsCopy,
-      subtotal: cartSubtotal,
-      discountAmount: cartDiscountAmount,
-      pointsRedeemedValue: pointsDiscountValue,
-      taxAmount: cartTax,
-      serviceCharge: cartServiceCharge,
-      total: totalDue,
-      totalCost: totalCost,
-      payments: payments,
-      amountTendered: totalPaid,
-      changeDue: changeDue,
+      id: saleId,
+      dateIso: nowIso,
+      items: List<CartItem>.from(cart),
+      subtotal: sub,
+      discountAmount: disc,
+      taxAmount: tax,
+      total: tot,
+      paymentMethod: paymentMethod,
+      splits: splits,
+      amountTendered: tendered,
+      changeAmount: change,
+      customerId: selectedCustomer?.id,
+      customerName: selectedCustomer?.name,
+      cashierName: currentUser?.name ?? 'Cashier',
+      storeId: currentStoreId,
+      syncedToCloud: false,
     );
-
-    final persisted = await persistSale(sale);
-    if (!persisted) {
-      logAudit(
-        'STORAGE_QUOTA_BLOCKED',
-        'Blocked sale $receiptId: insufficient remaining storage quota',
-      );
-      return null;
-    }
 
     sales.insert(0, sale);
-    _recentLocalSaleIds.add(sale.id);
-    if (_recentLocalSaleIds.length > 100) {
-      _recentLocalSaleIds.remove(_recentLocalSaleIds.first);
-    }
-    _scheduleCartSnapshotRestore();
+    _deductStockForItems(sale.items);
 
-    if (itemsCopy.any((i) => i.product.kitchenStation != 'Counter')) {
-      kitchenTickets.insert(
-        0,
-        KitchenTicket(
-          id: 'KDS-${receiptId.split('-').last}',
-          saleId: receiptId,
-          orderType: activeOrderType,
-          label: tableOrBuzzer,
-          createdAt: DateTime.now(),
-          items: itemsCopy,
-        ),
+    if (selectedCustomer != null) {
+      final cIdx = customers.indexWhere((c) => c.id == selectedCustomer!.id);
+      if (cIdx != -1) {
+        final earnedPoints = (tot / 100.0).floor();
+        final updatedCustomer = customers[cIdx].copyWith(
+          points: customers[cIdx].points + earnedPoints,
+          totalSpent: customers[cIdx].totalSpent + tot,
+        );
+        customers[cIdx] = updatedCustomer;
+        selectedCustomer = updatedCustomer;
+        _enqueueFirestoreWrite('customers', updatedCustomer.id, updatedCustomer.toJson());
+      }
+    }
+
+    if (createKitchenTicket) {
+      final ticket = KitchenTicket(
+        id: 'KDS-${DateTime.now().millisecondsSinceEpoch}',
+        saleId: sale.id,
+        orderLabel: kitchenOrderLabel?.trim().isNotEmpty == true
+            ? kitchenOrderLabel!.trim()
+            : sale.id,
+        createdAtIso: nowIso,
+        items: List<CartItem>.from(sale.items),
+        status: 'queued',
+        storeId: currentStoreId,
       );
+      kitchenTickets.insert(0, ticket);
+      _enqueueFirestoreWrite('kitchen_tickets', ticket.id, ticket.toJson());
     }
 
-    logAudit(
-      'SALE_COMPLETED',
-      '$receiptId · ${fmt(totalDue)} (${sale.primaryPaymentMethod})',
-    );
-    clearCart();
+    await _appendSaleToJournal(sale);
+    _enqueueFirestoreWrite('sales', sale.id, sale.toJson());
+
+    cart.clear();
+    manualDiscount = 0.0;
+    appliedDiscountCode = null;
+    selectedCustomer = null;
+
+    notifyPersistent();
     return sale;
   }
 
-  void _deductStockForItem(CartItem item) {
-    final prodIndex = products.indexWhere(
-      (p) => p.id == item.product.id && p.storeId == activeStoreId,
+  void refundSale(String saleId, {String reason = 'Customer return'}) {
+    final idx = sales.indexWhere((s) => s.id == saleId);
+    if (idx == -1 || sales[idx].refunded) return;
+    final sale = sales[idx];
+    final refundedSale = sale.copyWith(
+      refunded: true,
+      refundReason: reason,
+      refundedAtIso: DateTime.now().toIso8601String(),
     );
-    if (prodIndex < 0) return;
-    final prod = products[prodIndex];
-    if (prod.isComposite) {
-      for (final comp in prod.recipe) {
-        final cIdx = products.indexWhere(
-          (p) => p.id == comp.productId && p.storeId == activeStoreId,
-        );
-        if (cIdx >= 0 && products[cIdx].trackStock) {
-          final delta = (comp.qtyPerUnit * item.quantity).ceil();
-          products[cIdx].stock = (products[cIdx].stock - delta).clamp(0, 999999);
-          _syncProductRecordToStores(products[cIdx], 'STOCK_DEDUCTED');
-        }
-      }
-      return;
-    }
-    if (!prod.trackStock) return;
-    final qty = item.quantity.ceil();
-    if (item.variant != null) {
-      final vIdx = prod.variants.indexWhere((v) => v.id == item.variant!.id);
-      if (vIdx >= 0) {
-        prod.variants[vIdx].stock =
-            (prod.variants[vIdx].stock - qty).clamp(0, 999999);
-      }
-    }
-    prod.stock = (prod.stock - qty).clamp(0, 999999);
-    _syncProductRecordToStores(prod, 'STOCK_DEDUCTED');
-  }
+    sales[idx] = refundedSale;
 
-  void refundSale(SaleRecord sale, String reason) {
-    if (sale.refunded) return;
-    sale.refunded = true;
-    sale.refundReason = reason;
-    sale.refundedAt = DateTime.now();
     for (final item in sale.items) {
-      final prodIndex = products.indexWhere(
-        (p) => p.id == item.product.id && p.storeId == activeStoreId,
-      );
-      if (prodIndex >= 0 && products[prodIndex].trackStock) {
-        products[prodIndex].stock += item.quantity.ceil();
-        _syncProductRecordToStores(products[prodIndex], 'STOCK_REFUNDED');
+      final pIdx = products.indexWhere((p) => p.id == item.product.id);
+      if (pIdx != -1 && products[pIdx].trackInventory) {
+        products[pIdx] = products[pIdx].copyWith(stock: products[pIdx].stock + item.quantity);
+        _enqueueFirestoreWrite('products', products[pIdx].id, products[pIdx].toJson());
       }
     }
-    _syncPurchasing('sales', sale.id, sale.toJson(), 'SALE_REFUNDED');
-    logAudit('SALE_REFUNDED', '${sale.id} refunded · $reason');
-    notifyListeners();
+
+    _enqueueFirestoreWrite('sales', refundedSale.id, refundedSale.toJson());
+    notifyPersistent();
   }
 
-  void advanceKitchenTicket(String ticketId) {
-    final idx = kitchenTickets.indexWhere((k) => k.id == ticketId);
-    if (idx < 0) return;
-    final current = kitchenTickets[idx].status;
-    kitchenTickets[idx].status = switch (current) {
-      'Queued' => 'Preparing',
-      'Preparing' => 'Ready',
-      _ => 'Served',
-    };
-    notifyListeners();
-  }
-
-  void addProduct(Product product) {
-    final scoped = product.storeId.isEmpty
-        ? product.copyWith(storeId: activeStoreId)
-        : product;
-    products.insert(0, scoped);
-    _syncProductRecordToStores(scoped, 'PRODUCT_CREATED');
-    logAudit('PRODUCT_CREATED', '${scoped.name} (${scoped.sku})');
-    notifyListeners();
-  }
-
-  void updateProduct(Product updated) {
-    final idx = products.indexWhere((p) => p.id == updated.id);
-    if (idx < 0) return;
-    final previousStoreId = products[idx].storeId;
-    final preservedStoreId =
-        updated.storeId.isEmpty ? previousStoreId : updated.storeId;
-    final finalProduct = updated.copyWith(storeId: preservedStoreId);
-    products[idx] = finalProduct;
-    _syncProductRecordToStores(
-      finalProduct,
-      'PRODUCT_UPDATED',
-      extraStoreIds: {previousStoreId},
+  void openShift(double openingFloat) {
+    if (currentOpenShift != null) return;
+    final shift = ShiftSession(
+      id: 'SHF-${DateTime.now().millisecondsSinceEpoch}',
+      openedAtIso: DateTime.now().toIso8601String(),
+      openedBy: currentUser?.name ?? 'Cashier',
+      openingFloat: openingFloat,
+      storeId: currentStoreId,
     );
-    logAudit('PRODUCT_UPDATED', '${finalProduct.name} (${finalProduct.sku})');
-    notifyListeners();
+    shifts.insert(0, shift);
+    _enqueueFirestoreWrite('shifts', shift.id, shift.toJson());
+    notifyPersistent();
   }
 
-  void deleteProduct(String productId) {
-    final idx = products.indexWhere((p) => p.id == productId);
-    if (idx < 0) return;
-    final removed = products[idx];
-    products.removeWhere((p) => p.id == productId);
-    favoriteProductIds.remove(productId);
-    unawaited(
-      _deleteProductRecordFromStores(
-        removed,
-        extraStoreIds: {activeStoreId},
-      ),
+  void closeShift(double countedCash) {
+    final openShift = currentOpenShift;
+    if (openShift == null) return;
+    final idx = shifts.indexWhere((s) => s.id == openShift.id);
+    if (idx == -1) return;
+
+    final cashSales = storeSales
+        .where((s) =>
+            !s.refunded &&
+            _parseEpochMs(s.dateIso) >= _parseEpochMs(openShift.openedAtIso) &&
+            s.paymentMethod.toLowerCase() == 'cash')
+        .fold<double>(0.0, (sum, s) => sum + s.total);
+
+    final expected = openShift.openingFloat + cashSales + openShift.cashMovementsNet;
+    final closed = openShift.copyWith(
+      closedAtIso: DateTime.now().toIso8601String(),
+      closedBy: currentUser?.name ?? 'Cashier',
+      countedCash: countedCash,
+      expectedCash: expected,
     );
-    logAudit('PRODUCT_DELETED', '${removed.name} (${removed.sku})');
-    notifyListeners();
+    shifts[idx] = closed;
+    _enqueueFirestoreWrite('shifts', closed.id, closed.toJson());
+    notifyPersistent();
   }
 
-  void adjustStock(String productId, int delta, String reason) {
-    final idx = products.indexWhere(
-      (p) => p.id == productId && p.storeId == activeStoreId,
-    );
-    if (idx < 0) return;
-    products[idx].stock = (products[idx].stock + delta).clamp(0, 999999);
-    final adj = StockAdjustment(
-      timestamp: DateTime.now(),
-      productId: productId,
-      productName: products[idx].name,
-      delta: delta,
-      reason: reason,
-      user: currentUser.name,
-    );
-    adjustments.insert(0, adj);
-    _syncProductRecordToStores(products[idx], 'STOCK_ADJUSTED');
-    _syncPurchasing(
-      'adjustments',
-      '${adj.timestamp.microsecondsSinceEpoch}',
-      adj.toJson(),
-      'STOCK_ADJUSTED',
-    );
-    logAudit(
-      'STOCK_ADJUST',
-      '${products[idx].name} ${delta >= 0 ? '+$delta' : '$delta'} ($reason)',
-    );
-    notifyListeners();
+  void upsertProduct(Product product) {
+    final idx = products.indexWhere((p) => p.id == product.id);
+    final updated = product.copyWith(updatedAtIso: DateTime.now().toIso8601String());
+    if (idx == -1) {
+      products.add(updated);
+    } else {
+      products[idx] = updated;
+    }
+    _enqueueFirestoreWrite('products', updated.id, updated.toJson());
+    notifyPersistent();
   }
 
-  void createPurchaseOrder(
-    Supplier supplier,
-    List<PurchaseOrderLine> lines,
-  ) {
-    final po = PurchaseOrder(
-      id: 'PO-${DateTime.now().millisecondsSinceEpoch % 100000}',
-      supplierId: supplier.id,
-      supplierName: supplier.name,
-      createdAt: DateTime.now(),
-      lines: lines,
-    );
-    purchaseOrders.insert(0, po);
-    _syncPurchasing('purchase_orders', po.id, po.toJson(), 'PO_CREATED');
-    logAudit('PO_CREATED', '${po.id} to ${supplier.name}');
-    notifyListeners();
+  void addStore(StoreLocation store) {
+    final idx = stores.indexWhere((s) => s.id == store.id);
+    final updated = store.copyWith(updatedAtIso: DateTime.now().toIso8601String());
+    if (idx == -1) {
+      stores.add(updated);
+    } else {
+      stores[idx] = updated;
+    }
+    _enqueueFirestoreWrite('stores', updated.id, updated.toJson());
+    notifyPersistent();
   }
 
-  void receivePurchaseOrder(String poId, Map<String, int> receivedNow) {
-    final idx = purchaseOrders.indexWhere((p) => p.id == poId);
-    if (idx < 0) return;
-    final po = purchaseOrders[idx];
-    for (final entry in receivedNow.entries) {
-      final lineIdx = po.lines.indexWhere((l) => l.productId == entry.key);
-      if (lineIdx < 0 || entry.value <= 0) continue;
-      po.lines[lineIdx].qtyReceived += entry.value;
-      final prodIdx = products.indexWhere(
-        (p) => p.id == entry.key && p.storeId == activeStoreId,
-      );
-      if (prodIdx >= 0) {
-        products[prodIdx].stock += entry.value;
-        _syncProductRecordToStores(products[prodIdx], 'PO_STOCK_RECEIVED');
-      }
-    }
-    final allDone = po.lines.every((l) => l.qtyReceived >= l.qtyOrdered);
-    po.status = allDone ? 'Received' : 'Partial';
-    _syncPurchasing('purchase_orders', po.id, po.toJson(), 'PO_RECEIVED');
-    logAudit('PO_RECEIVED', '${po.id} marked ${po.status}');
-    notifyListeners();
+  void switchStore(String storeId) {
+    if (storeId.trim().isEmpty || currentStoreId == storeId) return;
+    currentStoreId = storeId;
+    cart.clear();
+    selectedCustomer = null;
+    notifyPersistent();
   }
 
-  List<SaleRecord> get storeSales =>
-      sales.where((s) => s.storeId == activeStoreId).toList();
-
-  List<SaleRecord> get completedSales =>
-      storeSales.where((s) => !s.refunded).toList();
-
-  double get grossSalesToday =>
-      completedSales.fold(0.0, (s, r) => s + r.total);
-
-  double get grossProfitToday =>
-      completedSales.fold(0.0, (s, r) => s + r.grossProfit);
-
-  double get averageTicketToday =>
-      completedSales.isEmpty ? 0 : grossSalesToday / completedSales.length;
-
-  Map<String, double> get salesByPaymentMethod {
-    final map = <String, double>{};
-    for (final s in completedSales) {
-      for (final p in s.payments) {
-        map[p.method] = (map[p.method] ?? 0) + p.amount;
-      }
+  @override
+  void dispose() {
+    _isDisposed = true;
+    _outboxTimer?.cancel();
+    _replayTimer?.cancel();
+    _snapshotDebounceTimer?.cancel();
+    _scaleClient?.stop();
+    for (final sub in _purchasingSubs) {
+      unawaited(sub.cancel());
     }
-    return map;
-  }
-
-  Map<String, double> get salesByCategory {
-    final map = <String, double>{};
-    for (final s in completedSales) {
-      for (final item in s.items) {
-        map[item.product.category] =
-            (map[item.product.category] ?? 0) + item.lineSubtotal;
-      }
-    }
-    return map;
-  }
-
-  List<MapEntry<String, int>> get topSellingItems {
-    final counts = <String, int>{};
-    for (final s in completedSales) {
-      for (final item in s.items) {
-        counts[item.product.name] =
-            (counts[item.product.name] ?? 0) + item.quantity.ceil();
-      }
-    }
-    final sorted = counts.entries.toList()
-      ..sort((a, b) => b.value.compareTo(a.value));
-    return sorted;
-  }
-
-  String fmt(double v) => '$currencySymbol${v.toStringAsFixed(2)}';
-
-  String buildReceiptText(SaleRecord sale, {int width = 32}) {
-    String pad(String left, String right) {
-      final space = (width - left.length - right.length).clamp(1, width);
-      return '$left${' ' * space}$right';
-    }
-
-    final line = '-' * width;
-    final b = StringBuffer()
-      ..writeln(activeStore.name.toUpperCase())
-      ..writeln(activeStore.address)
-      ..writeln('TIN: ${activeStore.tin}')
-      ..writeln(activeStore.receiptHeader)
-      ..writeln(line)
-      ..writeln(pad('Receipt: ${sale.id}', sale.orderType))
-      ..writeln(pad('Cashier: ${sale.cashierName}', sale.tableOrBuzzer ?? ''))
-      ..writeln(
-        'Date: ${sale.timestamp.toString().substring(0, 16)}',
-      );
-    if (sale.customer != null) {
-      b.writeln(
-        'Customer: ${sale.customer!.name} (${sale.customer!.points} pts)',
-      );
-    }
-    b.writeln(line);
-    for (final i in sale.items) {
-      final name = i.variant == null
-          ? i.product.name
-          : '${i.product.name} (${i.variant!.name})';
-      b.writeln(name);
-      final qtyStr = i.product.soldByWeight
-          ? '${i.quantity.toStringAsFixed(3)} ${i.product.unitLabel}'
-          : '${i.quantity.toInt()} x ${fmt(i.effectiveUnitPrice)}';
-      b.writeln(pad('  $qtyStr', fmt(i.lineSubtotal)));
-      if (i.selectedModifiers.isNotEmpty) {
-        b.writeln(
-          '  + ${i.selectedModifiers.map((m) => m.name).join(', ')}',
-        );
-      }
-    }
-    b.writeln(line);
-    b.writeln(pad('Subtotal', fmt(sale.subtotal)));
-    if (sale.discountAmount > 0) {
-      b.writeln(pad('Discount', '-${fmt(sale.discountAmount)}'));
-    }
-    if (sale.pointsRedeemedValue > 0) {
-      b.writeln(pad('Loyalty Points', '-${fmt(sale.pointsRedeemedValue)}'));
-    }
-    if (sale.serviceCharge > 0) {
-      b.writeln(pad('Service Charge', fmt(sale.serviceCharge)));
-    }
-    if (sale.taxAmount > 0) {
-      b.writeln(pad('VAT (12%)', fmt(sale.taxAmount)));
-    }
-    b.writeln(pad('TOTAL DUE', fmt(sale.total)));
-    b.writeln(line);
-    for (final p in sale.payments) {
-      b.writeln(pad('Paid (${p.method})', fmt(p.amount)));
-    }
-    b.writeln(pad('Change', fmt(sale.changeDue)));
-    b.writeln(line);
-    b.writeln(activeStore.receiptFooter);
-    return b.toString();
-  }
-
-  Future<Directory> _localFileDirectory(String subdir) async {
-    final baseDir = await getApplicationDocumentsDirectory();
-    final safeStore =
-        activeStoreId.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
-    final dir = Directory('${baseDir.path}/zirtech_pos/$safeStore/$subdir');
-    if (!await dir.exists()) {
-      await dir.create(recursive: true);
-    }
-    return dir;
-  }
-
-  Future<String?> saveProductPhotoLocally(XFile picked) async {
-    try {
-      final dir = await _localFileDirectory('products');
-      final rawName = picked.name;
-      final dotIndex = rawName.lastIndexOf('.');
-      final ext = (dotIndex > 0 && dotIndex < rawName.length - 1)
-          ? rawName.substring(dotIndex).toLowerCase()
-          : '.jpg';
-      final dest = File(
-        '${dir.path}/prod_${DateTime.now().millisecondsSinceEpoch}$ext',
-      );
-      await File(picked.path).copy(dest.path);
-      return dest.path;
-    } catch (_) {
-      return null;
-    }
-  }
-
-  Future<bool> _persistJsonLine(
-    String filename,
-    Map<String, dynamic> value,
-  ) async {
-    final encoded = jsonEncode({
-      'file': filename,
-      'bucket': storageSettings.bucket,
-      'record': value,
-    });
-    final bytes = utf8.encode(encoded).length;
-    if (!canStoreBytes(bytes)) return false;
-
-    final previous = _localJournalWrites[filename] ?? Future<void>.value();
-    var success = false;
-    final current = previous.catchError((_) {}).then((_) async {
-      try {
-        final dir = await _localFileDirectory('journals');
-        final file = File('${dir.path}/$filename');
-        await file.writeAsString(
-          '$encoded\n',
-          mode: FileMode.append,
-          flush: true,
-        );
-        _recordStorageBytes(bytes);
-        storageSettings.localTransactionCount++;
-        success = true;
-      } catch (_) {
-        success = false;
-      }
-    });
-    _localJournalWrites[filename] = current;
-    await current;
-    return success;
-  }
-
-  Future<bool> persistSale(SaleRecord sale) async {
-    final saved = await _persistJsonLine('sales.jsonl', sale.toJson());
-    if (!saved) return false;
-    _syncPurchasing(
-      'sales',
-      sale.id,
-      sale.toJson(),
-      'POS_SALE_COMPLETED',
-      storeIdOverride: sale.storeId,
-    );
-    return true;
-  }
-
-  Future<void> _loadLocalSales() async {
-    if (_localSalesLoading) return;
-    _localSalesLoading = true;
-    try {
-      final dir = await _localFileDirectory('journals');
-      final file = File('${dir.path}/sales.jsonl');
-      var added = false;
-      if (await file.exists()) {
-        final lines = await file.readAsLines();
-        for (final line in lines) {
-          if (line.trim().isEmpty) continue;
-          final decoded = jsonDecode(line);
-          if (decoded is Map && decoded['record'] is Map) {
-            final sale = SaleRecord.fromJson(
-              Map<String, dynamic>.from(decoded['record'] as Map),
-            );
-            if (sale.id.isNotEmpty &&
-                !sales.any((s) => s.id == sale.id && s.storeId == sale.storeId)) {
-              sales.add(sale);
-              added = true;
-            }
-          }
-        }
-      }
-      final ackFile = File('${dir.path}/sales_ack.json');
-      if (await ackFile.exists()) {
-        final ackDecoded = jsonDecode(await ackFile.readAsString());
-        if (ackDecoded is List) {
-          _cloudAcknowledgedSaleKeys.addAll(ackDecoded.map((e) => '$e'));
-        }
-      }
-      _localSalesLoaded = true;
-      if (added) {
-        sales.sort((a, b) => b.timestamp.compareTo(a.timestamp));
-        notifyListeners();
-      }
-    } catch (_) {
-    } finally {
-      _localSalesLoading = false;
-    }
-  }
-
-  Future<bool> _markSaleCloudAcknowledged(String storeId, String saleId) async {
-    final key = '$storeId|$saleId';
-    if (_cloudAcknowledgedSaleKeys.contains(key)) return true;
-    _cloudAcknowledgedSaleKeys.add(key);
-    try {
-      final dir = await _localFileDirectory('journals');
-      final file = File('${dir.path}/sales_ack.json');
-      await file.writeAsString(
-        jsonEncode(_cloudAcknowledgedSaleKeys.toList()),
-        flush: true,
-      );
-      return true;
-    } catch (_) {
-      return false;
-    }
-  }
-
-  void _replayUnacknowledgedLocalSales() {
-    for (final sale in sales) {
-      final key = '${sale.storeId}|${sale.id}';
-      if (!_cloudAcknowledgedSaleKeys.contains(key)) {
-        _syncPurchasing(
-          'sales',
-          sale.id,
-          sale.toJson(),
-          'POS_SALE_REPLAYED',
-          storeIdOverride: sale.storeId,
-        );
-      }
-    }
+    _purchasingSubs.clear();
+    super.dispose();
   }
 }

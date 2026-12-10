@@ -3,7 +3,7 @@
 name: Build retail-pos1 Android APK
 
 on:
-  workflow_dispatch:["main"]
+  workflow_dispatch:
 
 permissions:
   contents: read

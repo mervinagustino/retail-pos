@@ -658,7 +658,8 @@ class StoreOwnerAccount {
   String password;
   String rfidCardNumber;
   String accessRole;
-  
+  double storageQuotaMb;
+  double storageUsedMb;
   bool active;
   StoreOwnerAccount({
     required this.id,
@@ -669,7 +670,8 @@ class StoreOwnerAccount {
     required this.password,
     this.rfidCardNumber = '',
     this.accessRole = 'Store Owner',
-   
+    this.storageQuotaMb = 50.0,
+    this.storageUsedMb = 0.0,
     this.active = true,
   });
 
@@ -682,7 +684,8 @@ class StoreOwnerAccount {
     'password': password,
     'rfidCardNumber': rfidCardNumber,
     'accessRole': accessRole,
-  
+    'storageQuotaMb': storageQuotaMb,
+    'storageUsedMb': storageUsedMb,
     'active': active,
   };
 
